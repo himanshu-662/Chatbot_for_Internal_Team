@@ -1568,3 +1568,195 @@ textarea:focus-visible {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+
+/* ==========================================================================
+   MOTION & MICRO-INTERACTIONS (GPU-accelerated, 60fps, reduced-motion safe)
+   ========================================================================== */
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes slideInRight {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes pulseRing {
+  0% { box-shadow: 0 0 0 0 rgba(21, 128, 61, 0.45); }
+  70% { box-shadow: 0 0 0 5px rgba(21, 128, 61, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(21, 128, 61, 0); }
+}
+
+@keyframes drawerReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Home page staggered entrance */
+.home-hero {
+  animation: fadeSlideUp 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.home-stats .stat-card {
+  animation: fadeSlideUp 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.home-stats .stat-card:nth-child(1) { animation-delay: 40ms; }
+.home-stats .stat-card:nth-child(2) { animation-delay: 85ms; }
+.home-stats .stat-card:nth-child(3) { animation-delay: 130ms; }
+
+.home-section {
+  animation: fadeSlideUp 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: 90ms;
+}
+
+.suggest-card {
+  animation: fadeSlideUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.suggest-card:nth-child(1) { animation-delay: 60ms; }
+.suggest-card:nth-child(2) { animation-delay: 95ms; }
+.suggest-card:nth-child(3) { animation-delay: 130ms; }
+.suggest-card:nth-child(4) { animation-delay: 165ms; }
+.suggest-card:nth-child(5) { animation-delay: 200ms; }
+.suggest-card:nth-child(6) { animation-delay: 235ms; }
+
+.doc-mini-card {
+  animation: fadeSlideUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.doc-mini-card:nth-child(1) { animation-delay: 80ms; }
+.doc-mini-card:nth-child(2) { animation-delay: 115ms; }
+.doc-mini-card:nth-child(3) { animation-delay: 150ms; }
+.doc-mini-card:nth-child(4) { animation-delay: 185ms; }
+
+/* Tactile arrow nudge & card hover */
+.suggest-cta svg,
+.prompt-item svg {
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.suggest-card:hover .suggest-cta svg,
+.prompt-item:hover svg {
+  transform: translateX(3px);
+}
+
+.stat-card:not(.static):hover,
+.doc-mini-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.btn:active:not(:disabled),
+.nav-btn:active:not(:disabled),
+.dept-tab:active:not(:disabled),
+.demo-btn:active:not(:disabled),
+.fb-btn:active {
+  transform: scale(0.97);
+}
+
+.demo-btn {
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.demo-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+/* Smooth messages, drawers & auth */
+.msg.user {
+  animation: slideInRight 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.msg.assistant {
+  animation: fadeSlideUp 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sources-drawer {
+  animation: drawerReveal 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.auth-card {
+  animation: modalPop 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.modal-backdrop {
+  animation: fadeIn 0.16s ease both;
+}
+
+.modal {
+  animation: modalPop 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.toast {
+  animation: toastIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sidebar-scrim {
+  animation: fadeIn 0.18s ease both;
+}
+
+.dot.on {
+  animation: pulseRing 2.6s ease-out infinite;
+}
+
+.tab-btn {
+  transition: color 0.14s ease, border-color 0.18s ease;
+}
+
+.icon-btn-sm {
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+/* Respect user reduced-motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

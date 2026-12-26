@@ -234,7 +234,7 @@ export default function HomeView({
         </div>
 
         {/* Prompt Suggestion Grid */}
-        <div className="suggest-grid">
+        <div className="suggest-grid" key={`prompts-${selectedDept}`}>
           {visiblePrompts.map((item) => (
             <button
               key={`${item.dept}-${item.text}`}
@@ -263,7 +263,7 @@ export default function HomeView({
               View all ({docsData.total_documents}) →
             </button>
           </div>
-          <div className="doc-card-grid">
+          <div className="doc-card-grid" key={`docs-${selectedDept}`}>
             {featuredDocs.map((doc) => (
               <button
                 key={`${doc.department}/${doc.filename}`}
