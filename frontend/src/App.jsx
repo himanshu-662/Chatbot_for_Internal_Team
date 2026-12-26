@@ -38,6 +38,7 @@ import AuthScreen from './components/AuthScreen';
 import MessageBubble from './components/MessageBubble';
 import DocumentsModal from './components/DocumentsModal';
 import AdminConsoleModal from './components/AdminConsoleModal';
+import HomeView from './components/HomeView';
 
 const THEME_KEY = 'dms_internal_docs_theme_v4';
 
@@ -405,7 +406,6 @@ export default function App() {
     return <AuthScreen onAuthenticated={handleAuthenticated} />;
   }
 
-  const prompts = SAMPLE_QUERIES[effectiveRole] || SAMPLE_QUERIES.all_employees;
   const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
 
   return (
@@ -600,41 +600,16 @@ export default function App() {
         <div className="feed">
           <div className="feed-inner">
             {messages.length === 0 ? (
-              <div className="empty">
-                <h1>Search internal docs</h1>
-                <p className="empty-sub">
-                  Signed in as <strong>{user.full_name}</strong> ({roleInfo.label}). Answers come
-                  only from folders your role can access, persisted to your account history.
-                </p>
-
-                <div className="access-row">
-                  <span className="access-label">Folders:</span>
-                  {DEPT_OPTIONS.map((dept) => {
-                    const ok = effectiveRole === 'admin' || allowedTiers.includes(dept);
-                    return (
-                      <span key={dept} className={`folder-chip ${ok ? 'ok' : ''}`}>
-                        {ok ? <Check size={10} /> : <Lock size={10} />}
-                        {dept}
-                      </span>
-                    );
-                  })}
-                </div>
-
-                <div className="prompt-heading">Try a question</div>
-                <div className="prompt-list">
-                  {prompts.map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      className="prompt-item"
-                      onClick={() => handleSend(q)}
-                    >
-                      <span>{q}</span>
-                      <ArrowRight size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <HomeView
+                user={user}
+                effectiveRole={effectiveRole}
+                allowedTiers={allowedTiers}
+                sessions={sessions}
+                activeSessionId={activeId}
+                onAsk={(q) => handleSend(q)}
+                onSelectSession={(id) => selectSession(id)}
+                onOpenDocs={() => setShowDocs(true)}
+              />
             ) : (
               messages.map((msg) => (
                 <MessageBubble
