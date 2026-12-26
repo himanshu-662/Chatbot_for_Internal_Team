@@ -1,0 +1,9 @@
+# Full local development dependencies (Streamlit UI, PDF generator, ChromaDB, FlashRank)
+-r requirements.txt
+langchain
+langchain-community
+langchain-chroma
+faiss-cpu
+flashrank
+reportlab
+streamlit

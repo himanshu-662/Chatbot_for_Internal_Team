@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+chroma_db/
+data_store/
+logs/
+.cache/
+app.py
+generate_company_docs.py
+requirements-dev.txt
+RAG/1_*.py
+RAG/2_*.py
+RAG/3_*.py
+RAG/4_*.py
+RAG/5_*.py

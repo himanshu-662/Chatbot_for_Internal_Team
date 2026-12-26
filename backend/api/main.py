@@ -20,7 +20,6 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from RAG.unified_pipeline import UnifiedRAGPipeline, RBACManager
-from RAG.incremental_ingestion import sync_incremental_ingestion
 from api import db as database
 from api.auth import create_access_token, decode_access_token
 
@@ -435,19 +434,27 @@ async def upload_document(
     if ext not in {".pdf", ".docx", ".txt"}:
         raise HTTPException(status_code=400, detail=f"Unsupported format '{ext}'. Use .pdf, .docx, or .txt.")
 
-    target_dir = os.path.join(parent_dir, "data", dept_clean)
-    os.makedirs(target_dir, exist_ok=True)
-    file_path = os.path.join(target_dir, file.filename)
+    target_dir = "/tmp/dms_data" if os.environ.get("VERCEL") else os.path.join(parent_dir, "data")
+    dept_dir = os.path.join(target_dir, dept_clean)
+    os.makedirs(dept_dir, exist_ok=True)
+    file_path = os.path.join(dept_dir, file.filename)
     content = await file.read()
     with open(file_path, "wb") as f:
         f.write(content)
 
-    sync_result = sync_incremental_ingestion(
-        docs_path=os.path.join(parent_dir, "data"),
-        persist_directory=os.path.join(parent_dir, "chroma_db"),
-    )
+    chunks_added = 0
+    if not os.environ.get("VERCEL"):
+        try:
+            from RAG.incremental_ingestion import sync_incremental_ingestion
+            sync_result = sync_incremental_ingestion(
+                docs_path=os.path.join(parent_dir, "data"),
+                persist_directory=os.path.join(parent_dir, "chroma_db"),
+            )
+            chunks_added = sync_result.get("total_new_chunks", 0)
+        except Exception as e:
+            logger.warning(f"Incremental Chroma sync skipped ({e}); refreshing in-memory index.")
+
     pipeline.reload_corpus()
-    chunks_added = sync_result.get("total_new_chunks", 0)
     return {
         "status": "success",
         "filename": file.filename,

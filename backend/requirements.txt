@@ -1,16 +1,11 @@
-langchain
-langchain-community
-langchain-text-splitters
-langchain-google-genai
-langchain-chroma
-python-dotenv
-pypdf
-docx2txt
-reportlab
-faiss-cpu
-rank_bm25
-flashrank
-streamlit
+# Lean production dependencies for Vercel Serverless FastAPI (fits well under 500 MB)
 fastapi
 uvicorn
 python-multipart
+python-dotenv
+langchain-core
+langchain-text-splitters
+langchain-google-genai
+pypdf
+docx2txt
+rank-bm25

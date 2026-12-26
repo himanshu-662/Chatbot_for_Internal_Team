@@ -29,11 +29,38 @@ if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
     os.environ.pop("GEMINI_API_KEY", None)
 
 from langchain_core.documents import Document
-from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
-from langchain_community.retrievers import BM25Retriever
-from flashrank import Ranker, RerankRequest
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+try:
+    from langchain_chroma import Chroma
+    HAS_CHROMA = True
+except ImportError:
+    Chroma = None
+    HAS_CHROMA = False
+
+try:
+    from langchain_community.retrievers import BM25Retriever
+    HAS_LC_BM25 = True
+except ImportError:
+    BM25Retriever = None
+    HAS_LC_BM25 = False
+
+try:
+    from rank_bm25 import BM25Okapi
+    HAS_RANK_BM25 = True
+except ImportError:
+    BM25Okapi = None
+    HAS_RANK_BM25 = False
+
+try:
+    from flashrank import Ranker, RerankRequest
+    HAS_FLASHRANK = True
+except ImportError:
+    Ranker = None
+    RerankRequest = None
+    HAS_FLASHRANK = False
 
 # =============================================================================
 # 1. ROLE-BASED ACCESS CONTROL (RBAC) MANAGER
@@ -140,81 +167,158 @@ class QueryContextualizer:
 # 3. HYBRID RETRIEVER & RECIPROCAL RANK FUSION (RRF)
 # =============================================================================
 class HybridSearchEngine:
-    """Combines Role-Filtered Sparse BM25 keyword search with Dense Chroma Cosine similarity."""
+    """Combines Role-Filtered Sparse BM25 keyword search with Dense Chroma Cosine similarity.
+    Gracefully falls back to in-memory PDF + BM25Okapi when ChromaDB is unavailable (e.g., Vercel serverless)."""
 
     def __init__(self, persist_directory: str = None):
         if persist_directory is None:
             persist_directory = os.path.join(parent_dir, "chroma_db")
         self.persist_directory = persist_directory
+        self.data_directory = os.path.join(parent_dir, "data")
 
-        # Embedding & Chroma Store
-        self.embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
-        self.db = Chroma(
-            embedding_function=self.embedding_model,
-            persist_directory=self.persist_directory,
-            collection_metadata={"hnsw:space": "cosine"}
-        )
+        self.use_chroma = HAS_CHROMA and os.path.isdir(self.persist_directory) and not os.environ.get("VERCEL")
+        self.embedding_model = None
+        self.db = None
+
+        if self.use_chroma:
+            try:
+                self.embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
+                self.db = Chroma(
+                    embedding_function=self.embedding_model,
+                    persist_directory=self.persist_directory,
+                    collection_metadata={"hnsw:space": "cosine"}
+                )
+            except Exception as e:
+                print(f"[Search Engine] Chroma unavailable ({e}); using in-memory BM25 index.")
+                self.use_chroma = False
+
         self._bm25_retrievers = {}
         self._query_embedding_cache = {}
         self._refresh_corpus_cache()
 
+    def _load_docs_from_filesystem(self) -> List[Document]:
+        """Lightweight in-memory loader used on serverless deployments without ChromaDB."""
+        docs: List[Document] = []
+        if not os.path.isdir(self.data_directory):
+            return docs
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=500,
+            chunk_overlap=50,
+            separators=["\n\n", "\n", " ", ""]
+        )
+        for root, _, files in os.walk(self.data_directory):
+            for fname in sorted(files):
+                ext = os.path.splitext(fname)[1].lower()
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, self.data_directory).replace("\\", "/")
+                dept = rel.split("/")[0].lower() if "/" in rel else "public"
+                raw_text = ""
+                try:
+                    if ext == ".pdf":
+                        from pypdf import PdfReader
+                        reader = PdfReader(fpath)
+                        raw_text = "\n\n".join((p.extract_text() or "") for p in reader.pages)
+                    elif ext == ".txt":
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            raw_text = f.read()
+                    elif ext == ".docx":
+                        import docx2txt
+                        raw_text = docx2txt.process(fpath) or ""
+                except Exception as e:
+                    print(f"[Loader] Skipping {rel}: {e}")
+                    continue
+                if not raw_text.strip():
+                    continue
+                base_doc = Document(
+                    page_content=raw_text,
+                    metadata={"department": dept, "access_level": dept, "filename": fname, "rel_path": rel}
+                )
+                for chunk in splitter.split_documents([base_doc]):
+                    if chunk.page_content.strip():
+                        docs.append(chunk)
+        return docs
+
     def _refresh_corpus_cache(self):
-        """Loads all indexed documents from ChromaDB for in-memory BM25 retrieval."""
-        data = self.db.get(include=["documents", "metadatas"])
+        """Loads indexed documents from ChromaDB, or directly from data/ in lightweight mode."""
         self.cached_documents = []
-        for text, meta in zip(data.get("documents", []), data.get("metadatas", [])):
-            self.cached_documents.append(Document(page_content=text, metadata=meta or {}))
+        if self.use_chroma and self.db is not None:
+            data = self.db.get(include=["documents", "metadatas"])
+            for text, meta in zip(data.get("documents", []), data.get("metadatas", [])):
+                self.cached_documents.append(Document(page_content=text, metadata=meta or {}))
+        if not self.cached_documents:
+            self.cached_documents = self._load_docs_from_filesystem()
         self._bm25_retrievers.clear()
 
-    def build_bm25_retriever(self, role: str, k: int = 5) -> Optional[BM25Retriever]:
-        """Constructs an in-memory BM25 retriever restricted to the user's role permissions (cached)."""
+    def _get_authorized_docs(self, role: str) -> List[Document]:
+        if RBACManager.is_admin(role):
+            return self.cached_documents
+        allowed = RBACManager.get_allowed_categories(role)
+        return [
+            doc for doc in self.cached_documents
+            if doc.metadata.get("access_level", "public") in allowed
+        ]
+
+    def build_bm25_retriever(self, role: str, k: int = 5):
+        """Constructs a cached role-restricted BM25 retriever (LangChain or direct rank_bm25)."""
         norm_role = RBACManager.normalize_role(role)
         cache_key = (norm_role, k)
         if cache_key in self._bm25_retrievers:
             return self._bm25_retrievers[cache_key]
 
-        if RBACManager.is_admin(role):
-            authorized_docs = self.cached_documents
-        else:
-            allowed = RBACManager.get_allowed_categories(role)
-            authorized_docs = [
-                doc for doc in self.cached_documents
-                if doc.metadata.get("access_level", "public") in allowed
-            ]
-
+        authorized_docs = self._get_authorized_docs(role)
         if not authorized_docs:
             return None
 
-        bm25 = BM25Retriever.from_documents(authorized_docs)
-        bm25.k = k
-        self._bm25_retrievers[cache_key] = bm25
-        return bm25
+        if HAS_LC_BM25:
+            bm25 = BM25Retriever.from_documents(authorized_docs)
+            bm25.k = k
+            entry = ("lc", bm25)
+        elif HAS_RANK_BM25:
+            tokenized = [re.findall(r"\w+", d.page_content.lower()) for d in authorized_docs]
+            bm25 = BM25Okapi(tokenized)
+            entry = ("okapi", (bm25, authorized_docs))
+        else:
+            entry = ("lexical", authorized_docs)
+
+        self._bm25_retrievers[cache_key] = entry
+        return entry
 
     def search_dense(self, query: str, role: str, k: int = 5) -> List[Document]:
-        """Performs dense vector retrieval in ChromaDB with role metadata filtering and query embedding caching."""
+        """Performs dense vector retrieval in ChromaDB with role metadata filtering and caching."""
+        if not self.use_chroma or self.db is None or self.embedding_model is None:
+            return []
         search_filter = RBACManager.build_chroma_filter(role)
         norm_q = query.strip().lower()
         try:
-            # Check embedding cache for sub-millisecond retrieval
             if norm_q in self._query_embedding_cache:
                 query_vec = self._query_embedding_cache[norm_q]
                 return self.db.similarity_search_by_vector(query_vec, k=k, filter=search_filter)
 
-            # Compute and cache embedding vector
             query_vec = self.embedding_model.embed_query(query)
             self._query_embedding_cache[norm_q] = query_vec
             return self.db.similarity_search_by_vector(query_vec, k=k, filter=search_filter)
         except Exception as e:
-            # Fall back gracefully to BM25 sparse retrieval if network/DNS resolution fails for embedding API
             print(f"[Search Engine] Network notice: Dense embedding retrieval unavailable ({e}). Continuing with sparse matching.")
             return []
 
     def search_sparse(self, query: str, role: str, k: int = 5) -> List[Document]:
         """Performs sparse BM25 keyword retrieval filtered by role."""
-        bm25 = self.build_bm25_retriever(role=role, k=k)
-        if not bm25:
+        entry = self.build_bm25_retriever(role=role, k=k)
+        if not entry:
             return []
-        return bm25.invoke(query)
+        kind, obj = entry
+        if kind == "lc":
+            return obj.invoke(query)
+        q_tokens = re.findall(r"\w+", query.lower())
+        if kind == "okapi":
+            bm25, docs = obj
+            scores = bm25.get_scores(q_tokens)
+            ranked = sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)[:k]
+            return [docs[i] for i in ranked]
+        # Simple overlap fallback
+        q_set = set(q_tokens)
+        ranked = sorted(obj, key=lambda d: len(q_set & set(re.findall(r"\w+", d.page_content.lower()))), reverse=True)
+        return ranked[:k]
 
     @staticmethod
     def reciprocal_rank_fusion(dense_docs: List[Document], sparse_docs: List[Document], rrf_k: int = 60, top_n: int = 8) -> List[Document]:
@@ -245,30 +349,47 @@ class HybridSearchEngine:
 # 4. CROSS-ENCODER NEURAL RERANKER
 # =============================================================================
 class NeuralReranker:
-    """Applies FlashRank Cross-Encoder to compute deep semantic relevance scores."""
+    """Applies FlashRank Cross-Encoder when available, with lightweight lexical scoring fallback."""
 
     def __init__(self, model_name: str = "ms-marco-TinyBERT-L-2-v2"):
-        cache_dir = os.path.join(parent_dir, ".cache")
-        self.ranker = Ranker(model_name=model_name, cache_dir=cache_dir)
+        self.ranker = None
+        if HAS_FLASHRANK and not os.environ.get("VERCEL"):
+            cache_dir = os.path.join(parent_dir, ".cache")
+            try:
+                self.ranker = Ranker(model_name=model_name, cache_dir=cache_dir)
+            except Exception as e:
+                print(f"[Reranker] FlashRank unavailable ({e}); using lexical overlap scoring.")
 
     def rerank(self, query: str, candidate_docs: List[Document], top_k: int = 3) -> List[Document]:
         if not candidate_docs:
             return []
 
-        passages = [
-            {"id": idx, "text": doc.page_content, "meta": doc.metadata}
-            for idx, doc in enumerate(candidate_docs)
-        ]
+        if self.ranker is not None:
+            passages = [
+                {"id": idx, "text": doc.page_content, "meta": doc.metadata}
+                for idx, doc in enumerate(candidate_docs)
+            ]
+            rerank_req = RerankRequest(query=query, passages=passages)
+            ranked = self.ranker.rerank(rerank_req)
+            final_docs = []
+            for item in ranked[:top_k]:
+                original = candidate_docs[item["id"]]
+                original.metadata["rerank_score"] = float(item["score"])
+                final_docs.append(original)
+            return final_docs
 
-        rerank_req = RerankRequest(query=query, passages=passages)
-        ranked = self.ranker.rerank(rerank_req)
-
-        final_docs = []
-        for item in ranked[:top_k]:
-            original = candidate_docs[item["id"]]
-            original.metadata["rerank_score"] = float(item["score"])
-            final_docs.append(original)
-        return final_docs
+        # Lightweight deterministic scoring fallback for serverless bundles
+        q_tokens = set(re.findall(r"\w+", query.lower()))
+        scored = []
+        for idx, doc in enumerate(candidate_docs):
+            d_tokens = set(re.findall(r"\w+", doc.page_content.lower()))
+            overlap = len(q_tokens & d_tokens) / max(len(q_tokens), 1)
+            rrf_boost = 0.05 / (idx + 1)
+            score = round(min(0.99, overlap + rrf_boost), 4)
+            doc.metadata["rerank_score"] = score
+            scored.append((score, doc))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [d for _, d in scored[:top_k]]
 
 
 # =============================================================================
