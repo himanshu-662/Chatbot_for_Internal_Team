@@ -111,32 +111,43 @@ Users authenticate with specific role privileges. The retrieval engine limits qu
 
 ```bash
 Chatbot_for_Internal_Team/
-├── .gitignore                      # Excludes .env, .venv, chroma_db, and cache
+├── .env                            # API keys (gitignored)
+├── .gitignore                      # Excludes .env, .venv, chroma_db, node_modules, dist
 ├── README.md                       # Master project documentation
-├── requirements.txt                # Production and development dependencies
-├── app.py                          # Streamlit Web UI (Multi-Thread, Live Stream, Admin Upload, Feedback)
-├── generate_company_docs.py        # Synthetic enterprise PDF document generator
-├── api/                            # Production Enterprise REST & Streaming Gateway
-│   └── main.py                     # FastAPI backend (SSE /chat, /query, /upload, /health, /roles)
 ├── docs/
-│   ├── PRD.md                      # Product Requirements Document (Full Spec)
-│   └── TRD.md                      # Technical Requirements Document (Implementation)
-├── logs/                           # RAG Triad & Audit logs
-│   └── audit_feedback.jsonl        # User thumbs up/down evaluation audit trail
-├── data/                           # Partitioned internal enterprise PDFs
-│   ├── public/                     # General company handbook & benefits
-│   ├── engineering/                # Architecture, CI/CD, & security specs
-│   ├── hr/                         # Compensation, PIP, & grievance guidelines
-│   ├── finance/                    # Budgets, procurement, & cloud contracts
-│   └── management/                 # Board meeting minutes & M&A strategy
-└── RAG/                            # Modular RAG Implementation Modules
-    ├── 1_ingestion_pipeline.py     # Document loader, chunking & vector storage (alias: 1_ingection_pipeline.py)
-    ├── 2_retrieval_pipeline.py     # Basic dense similarity retrieval with metadata filter (alias: 2_retrivel_pipeline.py)
-    ├── 3_generation_pipeline.py    # Grounded RAG chain with source provenance
-    ├── 4_history_aware_generation.py# Multi-turn contextual conversational RAG
-    ├── 5_hybrid_search_and_reranking.py # Hybrid BM25 + Dense + FlashRank Reranker
-    ├── incremental_ingestion.py    # Hash-based incremental document ingestion ledger
-    └── unified_pipeline.py         # End-to-end production interactive CLI pipeline
+│   ├── PRD.md                      # Product Requirements Document
+│   └── TRD.md                      # Technical Requirements Document
+├── backend/                        # All Python backend, API & RAG assets
+│   ├── api/
+│   │   └── main.py                 # FastAPI REST & SSE Streaming API (port 8001)
+│   ├── RAG/                        # Modular RBAC RAG pipelines
+│   │   ├── 1_ingestion_pipeline.py
+│   │   ├── 2_retrieval_pipeline.py
+│   │   ├── 3_generation_pipeline.py
+│   │   ├── 4_history_aware_generation.py
+│   │   ├── 5_hybrid_search_and_reranking.py
+│   │   ├── incremental_ingestion.py
+│   │   └── unified_pipeline.py
+│   ├── data/                       # 14 multi-page corporate PDFs (3 pages each)
+│   ├── chroma_db/                  # Persistent Chroma vector store
+│   ├── logs/                       # Audit feedback JSONL logs
+│   ├── app.py                      # Streamlit Web UI (alternative)
+│   ├── generate_company_docs.py    # 3-page PDF dossier generator
+│   └── requirements.txt            # Backend Python dependencies
+└── frontend/                       # React + Vite web app (Vaulted Ledger UI)
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js
+    └── src/
+        ├── main.jsx
+        ├── App.jsx
+        ├── api.js
+        ├── constants.js
+        ├── styles.css
+        └── components/
+            ├── MessageBubble.jsx
+            ├── DocumentsModal.jsx
+            └── UploadModal.jsx
 ```
 
 ---
@@ -219,7 +230,11 @@ streamlit run app.py
 ### Step 5: Launch Enterprise REST & SSE Streaming API (FastAPI)
 Launch the enterprise gateway supporting real-time Server-Sent Events (SSE) streaming, role header/Bearer JWT authentication, and administrative uploads:
 ```bash
-uvicorn api.main:app --host 0.0.0.0 --port 8001 --reload
+# Run from project root:
+uvicorn backend.api.main:app --host 127.0.0.1 --port 8001 --reload
+# Or from inside backend/:
+cd backend
+uvicorn api.main:app --host 127.0.0.1 --port 8001 --reload
 ```
 Interactive Swagger API documentation is available at: **`http://localhost:8001/docs`**  
 The built React web frontend is also served directly at: **`http://localhost:8001/app`**

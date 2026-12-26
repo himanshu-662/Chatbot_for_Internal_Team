@@ -3,39 +3,37 @@ import {
   Shield,
   Plus,
   Trash2,
-  MessageSquare,
   Send,
   Square,
   Download,
-  UploadCloud,
-  FolderLock,
+  Upload,
+  FolderOpen,
   Sun,
   Moon,
   Menu,
   X,
   ArrowRight,
   Lock,
-  Zap,
+  Check,
 } from 'lucide-react';
-import { ROLE_META, SAMPLE_QUERIES } from './constants';
+import { ROLE_META, SAMPLE_QUERIES, DEPT_OPTIONS } from './constants';
 import { fetchHealth, fetchRoles, streamChat, submitFeedback } from './api';
 import MessageBubble from './components/MessageBubble';
 import UploadModal from './components/UploadModal';
 import DocumentsModal from './components/DocumentsModal';
 
-const STORAGE_KEY = 'dms_rbac_chat_sessions_v1';
-const THEME_KEY = 'dms_rbac_theme_v1';
+const STORAGE_KEY = 'dms_internal_docs_sessions_v4';
+const THEME_KEY = 'dms_internal_docs_theme_v4';
 
-function createThread(name = 'New Conversation') {
+function makeThread(title = 'New chat') {
   return {
-    id: `thread_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    title: name,
+    id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title,
     messages: [],
-    createdAt: new Date().toISOString(),
   };
 }
 
-function loadInitialSessions() {
+function loadSessions() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -43,14 +41,14 @@ function loadInitialSessions() {
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     }
   } catch (_) {
-    // ignore storage errors
+    // ignore
   }
-  return [createThread('General Thread')];
+  return [makeThread('New chat')];
 }
 
 export default function App() {
-  const [sessions, setSessions] = useState(loadInitialSessions);
-  const [activeId, setActiveId] = useState(() => loadInitialSessions()[0].id);
+  const [sessions, setSessions] = useState(loadSessions);
+  const [activeId, setActiveId] = useState(() => loadSessions()[0].id);
   const [role, setRole] = useState('all_employees');
   const [rolesMatrix, setRolesMatrix] = useState({
     all_employees: ['public'],
@@ -63,45 +61,57 @@ export default function App() {
   const [health, setHealth] = useState({ online: false, docs: 0 });
   const [input, setInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
-  const [showDiagnostics, setShowDiagnostics] = useState(true);
+  const [showTimings, setShowTimings] = useState(true);
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'light');
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [showUploadModal, setShowUploadModal] = useState(false);
-  const [showDocsModal, setShowDocsModal] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
+  const [showDocs, setShowDocs] = useState(false);
   const [feedbackMap, setFeedbackMap] = useState({});
   const [toast, setToast] = useState('');
 
   const abortRef = useRef(null);
   const bottomRef = useRef(null);
-  const textareaRef = useRef(null);
+  const inputRef = useRef(null);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeId) || sessions[0],
     [sessions, activeId]
   );
 
-  // Sync theme
+  const roleInfo = ROLE_META[role] || ROLE_META.all_employees;
+  const allowedTiers = rolesMatrix[role] || ['public'];
+  const isAdmin = role === 'admin';
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
-  // Persist sessions
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions));
     } catch (_) {
-      // ignore quota errors
+      // ignore
     }
   }, [sessions]);
 
-  // Auto-scroll on new messages
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSession?.messages?.length, isStreaming]);
 
-  // Initial backend health & role matrix load
-  const refreshBackendStatus = async () => {
+  // Ctrl+K / Cmd+K focuses the prompt input
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const refreshStatus = async () => {
     try {
       const [h, r] = await Promise.all([fetchHealth(), fetchRoles()]);
       setHealth({ online: true, docs: h.vector_corpus_documents || 0 });
@@ -112,52 +122,43 @@ export default function App() {
   };
 
   useEffect(() => {
-    refreshBackendStatus();
-    const timer = setInterval(refreshBackendStatus, 30000);
+    refreshStatus();
+    const timer = setInterval(refreshStatus, 30000);
     return () => clearInterval(timer);
   }, []);
 
-  const showToast = (msg) => {
+  const notify = (msg) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 2600);
+    setTimeout(() => setToast(''), 2200);
   };
 
-  const roleInfo = ROLE_META[role] || ROLE_META.all_employees;
-  const allowedTiers = rolesMatrix[role] || ['public'];
-  const isAdmin = role === 'admin';
-
   const handleNewChat = () => {
-    const t = createThread(`Thread ${sessions.length + 1}`);
+    const t = makeThread('New chat');
     setSessions((prev) => [t, ...prev]);
     setActiveId(t.id);
     setSidebarOpen(false);
+    setTimeout(() => inputRef.current?.focus(), 50);
   };
 
-  const handleDeleteChat = (id, e) => {
+  const handleDelete = (id, e) => {
     e.stopPropagation();
     if (sessions.length <= 1) return;
-    const remaining = sessions.filter((s) => s.id !== id);
-    setSessions(remaining);
-    if (activeId === id) setActiveId(remaining[0].id);
+    const next = sessions.filter((s) => s.id !== id);
+    setSessions(next);
+    if (activeId === id) setActiveId(next[0].id);
   };
 
-  const updateSessionMessages = (sessionId, updater) => {
-    setSessions((prev) =>
-      prev.map((s) => (s.id === sessionId ? updater(s) : s))
-    );
+  const patchSession = (id, fn) => {
+    setSessions((prev) => prev.map((s) => (s.id === id ? fn(s) : s)));
   };
 
-  const handleSend = async (overrideText) => {
-    const query = (overrideText ?? input).trim();
+  const handleSend = async (override) => {
+    const query = (override ?? input).trim();
     if (!query || isStreaming || !activeSession) return;
 
-    const sessionId = activeSession.id;
-    const userMsg = {
-      id: `usr_${Date.now()}`,
-      role: 'user',
-      content: query,
-    };
-    const asstId = `asst_${Date.now() + 1}`;
+    const sid = activeSession.id;
+    const userMsg = { id: `u_${Date.now()}`, role: 'user', content: query };
+    const asstId = `a_${Date.now() + 1}`;
     const asstMsg = {
       id: asstId,
       role: 'assistant',
@@ -168,23 +169,23 @@ export default function App() {
       streaming: true,
     };
 
-    const historyForApi = activeSession.messages
+    const history = activeSession.messages
       .filter((m) => !m.isError && (m.role === 'user' || m.role === 'assistant'))
       .map((m) => ({ role: m.role, content: m.content }));
 
-    updateSessionMessages(sessionId, (s) => ({
+    patchSession(sid, (s) => ({
       ...s,
       title:
         s.messages.length === 0
-          ? query.length > 32
-            ? `${query.slice(0, 32)}...`
+          ? query.length > 36
+            ? `${query.slice(0, 36)}...`
             : query
           : s.title,
       messages: [...s.messages, userMsg, asstMsg],
     }));
 
     setInput('');
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    if (inputRef.current) inputRef.current.style.height = 'auto';
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -194,10 +195,10 @@ export default function App() {
       await streamChat({
         query,
         role,
-        chatHistory: historyForApi,
+        chatHistory: history,
         signal: controller.signal,
         onMetadata: (evt) => {
-          updateSessionMessages(sessionId, (s) => ({
+          patchSession(sid, (s) => ({
             ...s,
             messages: s.messages.map((m) =>
               m.id === asstId
@@ -211,7 +212,7 @@ export default function App() {
           }));
         },
         onToken: (token) => {
-          updateSessionMessages(sessionId, (s) => ({
+          patchSession(sid, (s) => ({
             ...s,
             messages: s.messages.map((m) =>
               m.id === asstId ? { ...m, content: m.content + token } : m
@@ -219,55 +220,33 @@ export default function App() {
           }));
         },
         onDone: (evt) => {
-          updateSessionMessages(sessionId, (s) => ({
+          patchSession(sid, (s) => ({
             ...s,
             messages: s.messages.map((m) =>
-              m.id === asstId
-                ? { ...m, timings: evt.timings || null, streaming: false }
-                : m
+              m.id === asstId ? { ...m, timings: evt.timings || null, streaming: false } : m
             ),
           }));
         },
       });
     } catch (err) {
-      if (err.name === 'AbortError') {
-        updateSessionMessages(sessionId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.id === asstId
-              ? { ...m, streaming: false, content: m.content || '*(Generation stopped)*' }
-              : m
-          ),
-        }));
-      } else {
-        updateSessionMessages(sessionId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.id === asstId
-              ? {
-                  ...m,
-                  streaming: false,
-                  isError: true,
-                  content: `Unable to reach the knowledge API: ${err.message}`,
-                }
-              : m
-          ),
-        }));
-      }
+      patchSession(sid, (s) => ({
+        ...s,
+        messages: s.messages.map((m) =>
+          m.id === asstId
+            ? err.name === 'AbortError'
+              ? { ...m, streaming: false, content: m.content || 'Stopped.' }
+              : { ...m, streaming: false, isError: true, content: `Request failed: ${err.message}` }
+            : m
+        ),
+      }));
     } finally {
       setIsStreaming(false);
       abortRef.current = null;
-      updateSessionMessages(sessionId, (s) => ({
+      patchSession(sid, (s) => ({
         ...s,
-        messages: s.messages.map((m) =>
-          m.id === asstId ? { ...m, streaming: false } : m
-        ),
+        messages: s.messages.map((m) => (m.id === asstId ? { ...m, streaming: false } : m)),
       }));
     }
-  };
-
-  const handleStop = () => {
-    abortRef.current?.abort();
   };
 
   const handleFeedback = async (msg, rating) => {
@@ -284,314 +263,215 @@ export default function App() {
         citations: msg.citations || [],
         timings: msg.timings || {},
       });
-      showToast(
-        rating === 'thumbs_up'
-          ? 'Feedback logged as helpful'
-          : 'Feedback logged for RAG review'
-      );
+      notify(rating === 'thumbs_up' ? 'Marked helpful' : 'Saved for review');
     } catch (_) {
-      showToast('Could not save feedback to backend');
+      notify('Could not save feedback');
     }
   };
 
-  const handleExport = (format) => {
+  const handleExport = (fmt) => {
     const msgs = activeSession?.messages || [];
     if (!msgs.length) return;
-    let content = '';
-    let mime = 'text/plain';
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    let filename = `dms_chat_${stamp}.${format}`;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const content =
+      fmt === 'md'
+        ? [
+            `# DMS Solutions — ${activeSession.title}`,
+            `Role: ${role}`,
+            '',
+            ...msgs.map((m) => `**${m.role === 'user' ? 'You' : 'Assistant'}:**\n\n${m.content}\n`),
+          ].join('\n')
+        : JSON.stringify({ role, title: activeSession.title, messages: msgs }, null, 2);
 
-    if (format === 'md') {
-      mime = 'text/markdown';
-      const lines = [
-        `# DMS Solutions — Internal Knowledge Transcript`,
-        `**Role:** \`${role.toUpperCase()}\``,
-        `**Thread:** ${activeSession.title}`,
-        `**Exported:** ${new Date().toLocaleString()}`,
-        `\n---\n`,
-      ];
-      msgs.forEach((m, i) => {
-        lines.push(`### ${i + 1}. ${m.role === 'user' ? 'User' : 'Assistant'}`);
-        lines.push(`${m.content}\n`);
-        if (m.citations?.length) {
-          lines.push(`**Sources:**`);
-          m.citations.forEach((c) => {
-            lines.push(`- [${c.department?.toUpperCase()}] \`${c.filename}\` (${(c.rerank_score ?? 0).toFixed(4)})`);
-          });
-          lines.push('');
-        }
-      });
-      content = lines.join('\n');
-    } else {
-      mime = 'application/json';
-      content = JSON.stringify(
-        {
-          system: 'DMS Solutions Enterprise RBAC Knowledge Assistant',
-          role,
-          thread: activeSession.title,
-          exported_at: new Date().toISOString(),
-          messages: msgs,
-        },
-        null,
-        2
-      );
-    }
-
-    const blob = new Blob([content], { type: mime });
+    const blob = new Blob([content], {
+      type: fmt === 'md' ? 'text/markdown' : 'application/json',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename;
+    a.download = `dms_chat_${stamp}.${fmt}`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
-
-  const samples = SAMPLE_QUERIES[role] || SAMPLE_QUERIES.all_employees;
+  const prompts = SAMPLE_QUERIES[role] || SAMPLE_QUERIES.all_employees;
 
   return (
     <div className="app-shell">
-      {sidebarOpen && (
-        <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} />
-      )}
+      {sidebarOpen && <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} />}
 
-      {/* Sidebar */}
       <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`}>
-        <div className="sidebar-header">
+        <div className="sidebar-top">
           <div className="brand">
-            <div className="brand-icon">
-              <Shield size={18} />
+            <div className="brand-mark">
+              <Shield size={14} />
             </div>
-            <div>
-              <div className="brand-title">DMS Knowledge</div>
-              <div className="brand-subtitle">RBAC Enterprise RAG</div>
-            </div>
+            <span className="brand-name">DMS Internal Docs</span>
           </div>
           <button
-            className="btn btn-ghost btn-icon mobile-menu-btn"
+            className="btn btn-ghost btn-icon mobile-only"
             onClick={() => setSidebarOpen(false)}
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         </div>
 
-        <div className="sidebar-scroll">
-          {/* Role Control */}
-          <div className="sidebar-section">
-            <div className="section-label">
-              <span>Access Control Role</span>
-              <Lock size={11} />
-            </div>
+        <div className="sidebar-body">
+          <div className="nav-group">
+            <div className="nav-label">Role</div>
             <select
               className="role-select"
               value={role}
               onChange={(e) => {
                 setRole(e.target.value);
-                showToast(`Switched role to ${e.target.value.toUpperCase()}`);
+                notify(`Switched to ${ROLE_META[e.target.value]?.label || e.target.value}`);
               }}
             >
-              {Object.entries(ROLE_META).map(([key, meta]) => (
-                <option key={key} value={key}>
-                  {meta.label}
+              {Object.entries(ROLE_META).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v.label}
                 </option>
               ))}
             </select>
-            <div className="tier-chips">
-              {allowedTiers.map((t) => (
-                <span className="tier-chip" key={t}>
-                  {t}
-                </span>
-              ))}
-            </div>
           </div>
 
-          {/* Threads */}
-          <div className="sidebar-section">
-            <div className="section-label">
-              <span>Conversations</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>{sessions.length}</span>
-            </div>
-            <button className="btn btn-primary" onClick={handleNewChat} style={{ width: '100%' }}>
-              <Plus size={15} />
-              New Chat
+          <div className="nav-group">
+            <div className="nav-label">Chats</div>
+            <button className="nav-btn primary" onClick={handleNewChat}>
+              <Plus size={14} />
+              New chat
             </button>
-            <div className="thread-list">
-              {sessions.map((s) => (
-                <div
-                  key={s.id}
-                  className={`thread-item ${s.id === activeId ? 'active' : ''}`}
-                  onClick={() => {
-                    setActiveId(s.id);
-                    setSidebarOpen(false);
-                  }}
-                >
-                  <div className="thread-title">
-                    <MessageSquare size={14} style={{ flexShrink: 0, opacity: 0.7 }} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {s.title}
-                    </span>
-                  </div>
-                  {sessions.length > 1 && (
-                    <button
-                      className="thread-delete"
-                      onClick={(e) => handleDeleteChat(s.id, e)}
-                      title="Delete thread"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
+            {sessions.map((s) => (
+              <div
+                key={s.id}
+                className={`thread-row ${s.id === activeId ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveId(s.id);
+                  setSidebarOpen(false);
+                }}
+              >
+                <span className="thread-name">{s.title}</span>
+                {sessions.length > 1 && (
+                  <button
+                    className="icon-btn-sm"
+                    onClick={(e) => handleDelete(s.id, e)}
+                    title="Delete chat"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
 
-          {/* Knowledge Base & Admin */}
-          <div className="sidebar-section">
-            <div className="section-label">Knowledge Base</div>
-            <button
-              className="btn btn-secondary"
-              style={{ width: '100%', justifyContent: 'flex-start' }}
-              onClick={() => setShowDocsModal(true)}
-            >
-              <FolderLock size={15} />
-              Authorized Documents
+          <div className="nav-group">
+            <div className="nav-label">Library</div>
+            <button className="nav-btn" onClick={() => setShowDocs(true)}>
+              <FolderOpen size={14} />
+              Browse accessible docs
             </button>
             {isAdmin && (
-              <button
-                className="btn btn-secondary"
-                style={{ width: '100%', justifyContent: 'flex-start' }}
-                onClick={() => setShowUploadModal(true)}
-              >
-                <UploadCloud size={15} color="#2563eb" />
-                Upload Document (Admin)
+              <button className="nav-btn" onClick={() => setShowUpload(true)}>
+                <Upload size={14} />
+                Upload document
               </button>
             )}
-          </div>
-
-          {/* Export */}
-          <div className="sidebar-section">
-            <div className="section-label">Export Transcript</div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              <button
-                className="btn btn-secondary"
-                disabled={!activeSession?.messages?.length}
-                onClick={() => handleExport('md')}
-              >
-                <Download size={13} />
-                .MD
-              </button>
-              <button
-                className="btn btn-secondary"
-                disabled={!activeSession?.messages?.length}
-                onClick={() => handleExport('json')}
-              >
-                <Download size={13} />
-                .JSON
-              </button>
-            </div>
+            <button
+              className="nav-btn"
+              disabled={!activeSession?.messages?.length}
+              onClick={() => handleExport('md')}
+            >
+              <Download size={14} />
+              Export Markdown
+            </button>
+            <button
+              className="nav-btn"
+              disabled={!activeSession?.messages?.length}
+              onClick={() => handleExport('json')}
+            >
+              <Download size={14} />
+              Export JSON
+            </button>
           </div>
         </div>
 
-        <div className="sidebar-footer">
+        <div className="sidebar-foot">
+          <span className="status-line">
+            <span className={`dot ${health.online ? 'on' : 'off'}`} />
+            {health.online ? `${health.docs} chunks` : 'offline'}
+          </span>
           <button
-            className={`btn btn-secondary`}
-            style={{ width: '100%', justifyContent: 'space-between', fontSize: 12 }}
-            onClick={() => setShowDiagnostics((v) => !v)}
+            className="btn btn-ghost"
+            style={{ padding: '4px 6px', fontSize: 11.5 }}
+            onClick={() => setShowTimings((v) => !v)}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <Zap size={13} />
-              Latency Diagnostics
-            </span>
-            <span
-              style={{
-                fontWeight: 700,
-                color: showDiagnostics ? 'var(--success)' : 'var(--text-muted)',
-              }}
-            >
-              {showDiagnostics ? 'ON' : 'OFF'}
-            </span>
+            Timings {showTimings ? 'on' : 'off'}
           </button>
-
-          <div className="status-pill">
-            <span className={`status-dot ${health.online ? 'online' : 'offline'}`} />
-            <span>
-              {health.online
-                ? `API Online • ${health.docs} indexed chunks`
-                : 'API Offline — Start FastAPI'}
-            </span>
-          </div>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="main-area">
+      <main className="main">
         <header className="topbar">
           <div className="topbar-left">
             <button
-              className="btn btn-ghost btn-icon mobile-menu-btn"
+              className="btn btn-ghost btn-icon mobile-only"
               onClick={() => setSidebarOpen(true)}
-              aria-label="Open menu"
             >
-              <Menu size={19} />
+              <Menu size={17} />
             </button>
-            <div className="topbar-title">{activeSession?.title || 'Internal Knowledge Assistant'}</div>
+            <span className="topbar-title">{activeSession?.title}</span>
           </div>
 
           <div className="topbar-right">
-            <span
-              className="role-badge"
-              style={{
-                color: roleInfo.color,
-                background: theme === 'dark' ? 'rgba(255,255,255,0.06)' : roleInfo.bg,
-                borderColor: theme === 'dark' ? 'rgba(255,255,255,0.14)' : roleInfo.border,
-              }}
-            >
-              <Shield size={11} />
+            <span className="role-tag">
+              <Lock size={11} />
               {roleInfo.label}
             </span>
             <button
               className="btn btn-ghost btn-icon"
               onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-              title="Toggle theme"
+              title="Toggle light/dark mode"
             >
-              {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
+              {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
             </button>
           </div>
         </header>
 
-        <div className="chat-scroll">
-          <div className="chat-container">
+        <div className="feed">
+          <div className="feed-inner">
             {activeSession?.messages?.length === 0 ? (
-              <div className="welcome">
-                <div className="welcome-shield">
-                  <Shield size={28} />
-                </div>
-                <h1>Enterprise Knowledge Assistant</h1>
-                <p>
-                  Strict <strong>Role-Based Access Control</strong> enforced at both dense vector and
-                  BM25 retrieval layers before LLM generation. Currently viewing as{' '}
-                  <strong>{roleInfo.label}</strong> ({roleInfo.description}).
+              <div className="empty">
+                <h1>Search internal docs</h1>
+                <p className="empty-sub">
+                  Signed in as <strong>{roleInfo.label}</strong>. Answers are pulled only from
+                  documents your role can read, with links back to each source file.
                 </p>
 
-                <div className="sample-grid">
-                  {samples.map((q) => (
-                    <div
+                <div className="access-row">
+                  <span className="access-label">Folders:</span>
+                  {DEPT_OPTIONS.map((dept) => {
+                    const ok = isAdmin || allowedTiers.includes(dept);
+                    return (
+                      <span key={dept} className={`folder-chip ${ok ? 'ok' : ''}`}>
+                        {ok ? <Check size={10} /> : <Lock size={10} />}
+                        {dept}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                <div className="prompt-heading">Try a question</div>
+                <div className="prompt-list">
+                  {prompts.map((q) => (
+                    <button
                       key={q}
-                      className="sample-card"
+                      type="button"
+                      className="prompt-item"
                       onClick={() => handleSend(q)}
                     >
-                      <div className="sample-card-text">{q}</div>
-                      <div className="sample-card-hint">
-                        Ask question <ArrowRight size={13} />
-                      </div>
-                    </div>
+                      <span>{q}</span>
+                      <ArrowRight size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+                    </button>
                   ))}
                 </div>
               </div>
@@ -601,7 +481,7 @@ export default function App() {
                   key={msg.id}
                   message={msg}
                   isStreaming={Boolean(msg.streaming)}
-                  showDiagnosticsDefault={showDiagnostics}
+                  showDiagnosticsDefault={showTimings}
                   feedback={feedbackMap[msg.id]}
                   onFeedback={handleFeedback}
                 />
@@ -611,81 +491,66 @@ export default function App() {
           </div>
         </div>
 
-        <div className="composer-wrap">
-          <div className="composer">
+        <div className="composer-area">
+          <div className="composer-box">
             <textarea
-              ref={textareaRef}
+              ref={inputRef}
               rows={1}
               value={input}
-              placeholder={`Ask a question as ${roleInfo.label}...`}
+              placeholder={`Ask about ${allowedTiers.join(', ')} docs...`}
               onChange={(e) => {
                 setInput(e.target.value);
                 e.target.style.height = 'auto';
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
               }}
-              onKeyDown={handleKeyDown}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSend();
+                }
+              }}
               disabled={isStreaming}
             />
             {isStreaming ? (
               <button
                 className="btn btn-secondary btn-icon"
-                onClick={handleStop}
-                title="Stop streaming"
+                onClick={() => abortRef.current?.abort()}
+                title="Stop"
               >
-                <Square size={14} fill="currentColor" />
+                <Square size={12} fill="currentColor" />
               </button>
             ) : (
               <button
                 className="btn btn-primary btn-icon"
                 onClick={() => handleSend()}
                 disabled={!input.trim()}
-                title="Send message"
+                title="Send"
               >
-                <Send size={15} />
+                <Send size={14} />
               </button>
             )}
           </div>
-          <div className="composer-hint">
-            <span>Enter to send • Shift + Enter for newline</span>
-            <span>Hybrid BM25 + Gemini Dense + FlashRank Reranker</span>
+          <div className="composer-meta">
+            <span>Enter to send · Shift+Enter for newline · Ctrl+K to focus</span>
+            <span>Access filtered before generation</span>
           </div>
         </div>
       </main>
 
-      {showUploadModal && (
+      {showUpload && (
         <UploadModal
           role={role}
-          onClose={() => setShowUploadModal(false)}
+          onClose={() => setShowUpload(false)}
           onUploaded={() => {
-            refreshBackendStatus();
-            showToast('Document indexed & corpus reloaded');
+            refreshStatus();
+            notify('Document indexed');
           }}
         />
       )}
 
-      {showDocsModal && (
-        <DocumentsModal role={role} onClose={() => setShowDocsModal(false)} />
-      )}
+      {showDocs && <DocumentsModal role={role} onClose={() => setShowDocs(false)} />}
 
-      {toast && (
-        <div
-          style={{
-            position: 'fixed',
-            bottom: 84,
-            right: 24,
-            background: '#0f172a',
-            color: '#f8fafc',
-            padding: '10px 14px',
-            borderRadius: 10,
-            fontSize: 12.5,
-            fontWeight: 500,
-            boxShadow: 'var(--shadow-lg)',
-            zIndex: 120,
-          }}
-        >
-          {toast}
-        </div>
-      )}
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }

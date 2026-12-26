@@ -140,7 +140,7 @@ class FeedbackRequest(BaseModel):
     citations: Optional[List[Dict[str, Any]]] = []
     timings: Optional[Dict[str, Any]] = {}
 
-AUDIT_LOG_DIR = os.path.join(parent_dir, "logs")
+AUDIT_LOG_DIR = "/tmp/dms_logs" if os.environ.get("VERCEL") else os.path.join(parent_dir, "logs")
 os.makedirs(AUDIT_LOG_DIR, exist_ok=True)
 AUDIT_LOG_FILE = os.path.join(AUDIT_LOG_DIR, "audit_feedback.jsonl")
 
@@ -381,8 +381,9 @@ def list_documents(
         "documents": documents
     }
 
-# Optional static mount for built React frontend
-FRONTEND_DIST = os.path.join(parent_dir, "frontend", "dist")
+# Optional static mount for built React frontend (located at <root>/frontend/dist)
+project_root = os.path.dirname(parent_dir)
+FRONTEND_DIST = os.path.join(project_root, "frontend", "dist")
 if os.path.isdir(FRONTEND_DIST):
     app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="frontend_assets")
 

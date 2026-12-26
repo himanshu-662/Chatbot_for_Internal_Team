@@ -10,9 +10,9 @@
 
 ## 1. Executive Summary & Vision
 
-In enterprise environments, internal documentation is fragmented across various departments (Engineering, Human Resources, Finance, Management, and General Corporate Operations). Traditional keyword search engines or unpartitioned AI chatbots pose a critical security risk: **unauthorized data exposure** (e.g., exposing executive M&A strategies or confidential HR compensation bands to unauthorized personnel) and **hallucination**.
+In enterprise environments, internal documentation lives across separate departments (Engineering, Human Resources, Finance, Management, and General Operations). Standard keyword search or unpartitioned chatbots risk leaking sensitive records (such as executive M&A plans or HR salary bands) and making up answers.
 
-The **DMS Solutions RBAC Internal Chatbot** is a production-grade, multi-stage Retrieval-Augmented Generation (RAG) platform designed to deliver instant, context-grounded, and secure answers to internal team queries. The system enforces strict **Role-Based Access Control (RBAC)** at the vector and keyword retrieval layers, ensuring employees only retrieve and generate answers from documents within their authorized permission boundaries.
+The **DMS Solutions RBAC Internal Chatbot** is a multi-stage Retrieval-Augmented Generation (RAG) app that answers internal questions using only approved documents. It enforces **Role-Based Access Control (RBAC)** directly at the vector and keyword retrieval layer so employees only see content their role allows.
 
 ```
        +-------------------------------------------------------------+
@@ -94,7 +94,7 @@ The platform segments users into 6 distinct roles. Access is strictly partitione
 | `hr` | `public`, `hr` | Compensation leveling salary bands, equity RSU allocations, PIP protocols, whistleblower and grievance procedures. | "What are the base salary and bonus targets for Level 3 Senior Engineers?" |
 | `finance` | `public`, `finance` | Approved Q3 departmental budgets, AWS 3-Year EDP commitments, vendor procurement limits, travel expense per-diems. | "What is the Q3 allocated budget for AWS cloud infrastructure?" |
 | `management` | `public`, `engineering`, `hr`, `finance`, `management` | M&A strategic acquisition plans (Project Titan), Board meeting minutes, Series C financing memo, all departmental records. | "What are the negotiated cash vs. stock terms for Project Titan M&A?" |
-| `admin` | `public`, `engineering`, `hr`, `finance`, `management` *(Full Unrestricted Access)* | 100% of internal documentation, vector database indexing logs, system configuration parameters. | System audit, enterprise compliance checks, comprehensive cross-departmental queries. |
+| `admin` | `public`, `engineering`, `hr`, `finance`, `management` *(Full Access)* | All internal documents, vector database logs, and system settings. | System audits, compliance checks, cross-team queries. |
 
 ---
 
@@ -114,8 +114,8 @@ The platform segments users into 6 distinct roles. Access is strictly partitione
 - **I want to** ask follow-up questions referencing previous answers (e.g., *"How many days can I roll over?"* following a vacation question),
 - **So that** I don't have to re-type the full context in every message.
 - **Acceptance Criteria:**
-  - LLM automatically rewrites ambiguous queries into self-contained search queries prior to vector retrieval.
-  - Chat history maintains conversational coherence across multi-turn interactions.
+  - LLM rewrites ambiguous follow-ups into standalone search queries before vector retrieval.
+  - Chat history stays coherent across multi-turn conversations.
 
 ### US-03: Precise Hybrid Search & Technical Query Answering
 - **As a** DevOps or Finance professional,
@@ -224,10 +224,10 @@ Assistant: The total acquisition valuation negotiated for Project Titan (CloudMe
 | - Unified multi-turn hybrid search (BM25 + Dense Vectors) + RRF + FlashRank Reranker       |
 | - Interactive production CLI with /role, /whoami, /verbose, /history, /benchmark commands   |
 +---------------------------------------------------------------------------------------------+
-| Phase 5: Enterprise Web UI & Production API Deployment (FUTURE SCOPE)                       |
-| - FastAPI backend with SSE streaming responses                                              |
-| - Next.js / Tailwind modern web frontend with role switcher and citation badges            |
-| - Enterprise SSO (OAuth2 / Okta / Azure AD OIDC JWT) authentication                         |
-| - LangSmith observability & retrieval tracing                                               |
+| Phase 5: Web UI & Production API (COMPLETED)                                                |
+| - FastAPI backend with SSE streaming, feedback logging, and RBAC document endpoints         |
+| - React + Vite frontend with role switcher, source cards, and session history               |
+| - Enterprise SSO (OAuth2 / Okta / Azure AD OIDC JWT) authentication (next)                  |
+| - LangSmith observability & retrieval tracing (next)                                        |
 +---------------------------------------------------------------------------------------------+
 ```

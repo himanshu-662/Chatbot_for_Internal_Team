@@ -17,10 +17,12 @@ logging.getLogger("google_genai").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-# Dynamic path resolution
+# Dynamic path resolution (supports running from root or backend/)
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
+project_root = os.path.dirname(parent_dir)
 load_dotenv(os.path.join(parent_dir, ".env"))
+load_dotenv(os.path.join(project_root, ".env"))
 
 # Harmonize Google API keys to eliminate duplicate key warning spam
 if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
