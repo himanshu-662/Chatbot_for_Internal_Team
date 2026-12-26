@@ -1,6 +1,13 @@
 import os
 import sys
+import logging
+import warnings
 from dotenv import load_dotenv
+
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+
 from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
@@ -14,6 +21,10 @@ parent_dir = os.path.dirname(current_dir)
 
 # Load the environment variables from .env at the project root
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
 
 persistent_directory = os.path.join(parent_dir, "chroma_db")
 
@@ -70,7 +81,11 @@ def retrieve_documents(query: str, role: str = "all_employees", k: int = 3):
     print(f"\n[RBAC] Query: '{query}' | Role: '{role}' | Allowed Categories: {tier_info}")
     
     retriever = build_retriever_for_role(role=role, k=k)
-    relevant_documents = retriever.invoke(query)
+    try:
+        relevant_documents = retriever.invoke(query)
+    except Exception as e:
+        print(f"[RBAC] Network Error: Unable to embed query ({e}).")
+        return []
     
     print(f"[RBAC] Retrieved {len(relevant_documents)} document chunk(s) authorized for role '{role}'.")
     return relevant_documents

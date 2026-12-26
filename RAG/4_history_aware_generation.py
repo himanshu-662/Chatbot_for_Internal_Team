@@ -1,6 +1,13 @@
 import os
 import sys
+import logging
+import warnings
 from dotenv import load_dotenv
+
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+
 from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
@@ -15,6 +22,10 @@ parent_dir = os.path.dirname(current_dir)
 
 # Load the environment variables from .env at the project root
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
 
 persistent_directory = os.path.join(parent_dir, "chroma_db")
 
@@ -169,10 +180,10 @@ def main():
             if user_input.startswith("/role"):
                 parts = user_input.split(maxsplit=1)
                 if len(parts) > 1:
-                    new_role = parts[1].strip().lower()
+                    new_role = parts[1].strip().lower().replace(" ", "_")
                     if new_role in ROLE_PERMISSIONS:
                         current_role = new_role
-                        norm_new = new_role.replace(" ", "_")
+                        norm_new = new_role
                         tiers = "ALL DOCUMENTS (UNRESTRICTED)" if norm_new in ["admin", "superuser"] else get_allowed_access_levels(current_role)
                         print(f"-> Switched active role to: '{current_role}' (Authorized tiers: {tiers})")
                     else:

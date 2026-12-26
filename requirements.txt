@@ -10,3 +10,7 @@ reportlab
 faiss-cpu
 rank_bm25
 flashrank
+streamlit
+fastapi
+uvicorn
+python-multipart

@@ -1,7 +1,17 @@
 import os
 import sys
 import time
+import json
+import hashlib
 import shutil
+import logging
+import warnings
+from datetime import datetime
+
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+
 from langchain_community.document_loaders import TextLoader, PyPDFLoader, Docx2txtLoader, DirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -18,6 +28,10 @@ parent_dir = os.path.dirname(current_dir)
 
 # Load the environment variables from .env at the project root
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
 
 # Loading the files and attaching Role-Based Access Control (RBAC) metadata
 def load_documents(docs_path="./data"):
@@ -113,20 +127,36 @@ def split_documents(documents, chunk_size=500, chunk_overlap=50):
 
     return chunks
 
+def sanitize_id_prefix(rel_path: str) -> str:
+    """Generates a clean, deterministic ID prefix for document chunks."""
+    normalized = rel_path.replace("\\", "/").strip("/")
+    return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in normalized)
+
 # Embedding and storing in a vector database
 def create_vector_store(chunks, persist_directory=None, reset_db=True):
     """Create a persistent vector store using Chroma and Google Generative AI embeddings."""
     if persist_directory is None:
         persist_directory = os.path.join(parent_dir, "chroma_db")
         
+    embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
+    
     if reset_db and os.path.exists(persist_directory):
         print(f"Clearing existing vector store at {persist_directory} for fresh RBAC indexing...")
+        try:
+            temp_db = Chroma(
+                embedding_function=embedding_model,
+                persist_directory=persist_directory,
+                collection_metadata={"hnsw:space": "cosine"}
+            )
+            existing = temp_db.get()
+            if existing and existing.get("ids"):
+                temp_db.delete(ids=existing["ids"])
+        except Exception:
+            pass
         shutil.rmtree(persist_directory, ignore_errors=True)
         time.sleep(1)
 
     print(f"Creating embeddings and storing in ChromaDB at {persist_directory}...")
-
-    embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
     
     # Create vector store with ChromaDB
     print(f"--- Initializing vector store with ChromaDB ---")
@@ -136,6 +166,23 @@ def create_vector_store(chunks, persist_directory=None, reset_db=True):
         collection_metadata={"hnsw:space": "cosine"}
     )
 
+    # Assign deterministic chunk IDs
+    abs_data_dir = os.path.abspath(os.path.join(parent_dir, "data"))
+    chunk_ids = []
+    file_chunk_tracker = {}
+
+    for chunk in chunks:
+        source_path = chunk.metadata.get("source", "")
+        if source_path:
+            rel_path = os.path.relpath(os.path.abspath(source_path), abs_data_dir).replace("\\", "/")
+        else:
+            rel_path = chunk.metadata.get("filename", "doc")
+        
+        c_idx = file_chunk_tracker.get(rel_path, 0)
+        file_chunk_tracker[rel_path] = c_idx + 1
+        chunk_id = f"{sanitize_id_prefix(rel_path)}_chk_{c_idx}"
+        chunk_ids.append(chunk_id)
+
     # Batch processing to respect rate limits
     batch_size = 5
     total_chunks = len(chunks)
@@ -143,14 +190,49 @@ def create_vector_store(chunks, persist_directory=None, reset_db=True):
     
     for i in range(0, total_chunks, batch_size):
         batch = chunks[i : i + batch_size]
+        batch_ids = chunk_ids[i : i + batch_size]
         batch_num = i // batch_size + 1
         total_batches = (total_chunks + batch_size - 1) // batch_size
         print(f"Processing batch {batch_num} of {total_batches}...")
-        vector_store.add_documents(batch)
+        vector_store.add_documents(documents=batch, ids=batch_ids)
 
         # Sleep to respect rate limits
         if i + batch_size < total_chunks:
-            time.sleep(10)
+            time.sleep(6)
+
+    # Save manifest for incremental ingestion compatibility
+    try:
+        manifest_path = os.path.join(persist_directory, "ingestion_manifest.json")
+        manifest_files = {}
+        for chunk, cid in zip(chunks, chunk_ids):
+            source_path = chunk.metadata.get("source", "")
+            if source_path and os.path.exists(source_path):
+                rel_path = os.path.relpath(os.path.abspath(source_path), abs_data_dir).replace("\\", "/")
+                if rel_path not in manifest_files:
+                    with open(source_path, "rb") as f:
+                        file_hash = hashlib.sha256(f.read()).hexdigest()
+                    manifest_files[rel_path] = {
+                        "sha256": file_hash,
+                        "mtime": os.path.getmtime(source_path),
+                        "size_bytes": os.path.getsize(source_path),
+                        "department": chunk.metadata.get("access_level", "public"),
+                        "access_level": chunk.metadata.get("access_level", "public"),
+                        "chunk_count": 0,
+                        "chunk_ids": []
+                    }
+                manifest_files[rel_path]["chunk_count"] += 1
+                manifest_files[rel_path]["chunk_ids"].append(cid)
+        
+        manifest = {
+            "version": "1.0",
+            "last_sync": datetime.now().isoformat(),
+            "files": manifest_files
+        }
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        print(f"Ingestion manifest saved to {manifest_path}")
+    except Exception as e:
+        print(f"Notice: Manifest creation skipped ({e})")
 
     print(f"\nVector store created and persisted at {persist_directory}")
     print(f"--- Vector Store created successfully with RBAC metadata! ---")

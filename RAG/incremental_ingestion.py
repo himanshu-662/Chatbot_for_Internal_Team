@@ -4,7 +4,14 @@ import time
 import json
 import hashlib
 import shutil
+import logging
+import warnings
 from datetime import datetime
+
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+
 from langchain_community.document_loaders import TextLoader, PyPDFLoader, Docx2txtLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -21,6 +28,10 @@ parent_dir = os.path.dirname(current_dir)
 
 # Load environment variables
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
 
 MANIFEST_FILENAME = "ingestion_manifest.json"
 
@@ -112,17 +123,29 @@ def sync_incremental_ingestion(docs_path=None, persist_directory=None, force_res
     print(f"Manifest File:     {manifest_path}")
 
     # Handle force-reset
+    embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
+    
     if force_reset:
         print("\n[Force-Reset] Wiping existing vector store and manifest for full re-index...")
         if os.path.exists(persist_directory):
+            try:
+                temp_db = Chroma(
+                    embedding_function=embedding_model,
+                    persist_directory=persist_directory,
+                    collection_metadata={"hnsw:space": "cosine"}
+                )
+                existing = temp_db.get()
+                if existing and existing.get("ids"):
+                    temp_db.delete(ids=existing["ids"])
+            except Exception:
+                pass
             shutil.rmtree(persist_directory, ignore_errors=True)
             time.sleep(1)
         manifest = {"version": "1.0", "last_sync": None, "files": {}}
     else:
         manifest = load_manifest(manifest_path)
 
-    # Initialize Embedding Model & Chroma Vector Store
-    embedding_model = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-2")
+    # Initialize Chroma Vector Store
     vector_store = Chroma(
         embedding_function=embedding_model,
         persist_directory=persist_directory,
@@ -270,7 +293,16 @@ def sync_incremental_ingestion(docs_path=None, persist_directory=None, force_res
     print(f"\n[Success] Incremental sync complete! Indexed {total_new_chunks} chunk(s) across {len(files_to_index)} file(s).")
     print(f"Manifest saved to: {manifest_path}")
     print("=" * 75 + "\n")
-    return vector_store
+    return {
+        "status": "success",
+        "added": len(added_files),
+        "modified": len(modified_files),
+        "deleted": len(deleted_files),
+        "unchanged": len(unchanged_files),
+        "total_new_chunks": total_new_chunks,
+        "files_indexed": [f["rel_path"] for f in files_to_index],
+        "vector_store": vector_store
+    }
 
 if __name__ == "__main__":
     import argparse

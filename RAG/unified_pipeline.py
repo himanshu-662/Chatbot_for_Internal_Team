@@ -2,15 +2,16 @@ import os
 import sys
 import time
 import argparse
+import logging
+import warnings
+import re
+import concurrent.futures
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
-from langchain_core.documents import Document
-from langchain_chroma import Chroma
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
-from langchain_community.retrievers import BM25Retriever
-from flashrank import Ranker, RerankRequest
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
 
 # Reconfigure stdout for UTF-8 on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -20,6 +21,17 @@ if hasattr(sys.stdout, 'reconfigure'):
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
+
+from langchain_core.documents import Document
+from langchain_chroma import Chroma
+from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langchain_community.retrievers import BM25Retriever
+from flashrank import Ranker, RerankRequest
 
 # =============================================================================
 # 1. ROLE-BASED ACCESS CONTROL (RBAC) MANAGER
@@ -74,8 +86,15 @@ class RBACManager:
 class QueryContextualizer:
     """Reformulates multi-turn conversational queries into standalone, self-contained search queries."""
 
+    FOLLOWUP_TRIGGERS = {
+        'it', 'its', 'they', 'them', 'their', 'theirs', 'this', 'that', 'these', 'those',
+        'also', 'too', 'either', 'neither', 'same', 'above', 'earlier', 'previous', 'previously', 'mentioned',
+        'instead', 'then'
+    }
+    FOLLOWUP_PHRASES = ['what about', 'how about', 'and for', 'and what', 'and how', 'why so', 'what if']
+
     def __init__(self, model_name: str = "gemini-flash-lite-latest"):
-        self.llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.0)
+        self.llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.0, max_output_tokens=80, timeout=10.0)
         self.system_prompt = (
             "Given a chat history and the latest user question which might reference context "
             "in the chat history, formulate a standalone question which can be understood "
@@ -83,16 +102,36 @@ class QueryContextualizer:
             "and otherwise return it exactly as is."
         )
 
+    def needs_contextualization(self, query: str) -> bool:
+        """Fast heuristic check to bypass expensive LLM calls if the query is already self-contained."""
+        q_lower = query.strip().lower()
+        words = set(re.findall(r'\b[a-z]+\b', q_lower))
+        if len(words) < 4:
+            return True
+        for phrase in self.FOLLOWUP_PHRASES:
+            if phrase in q_lower:
+                return True
+        if any(w in self.FOLLOWUP_TRIGGERS for w in words):
+            return True
+        return False
+
     def contextualize(self, query: str, chat_history: List[Any]) -> str:
         if not chat_history:
+            return query
+
+        # Fast bypass: if question has no pronouns or follow-up markers, skip LLM roundtrip!
+        if not self.needs_contextualization(query):
             return query
 
         messages = [SystemMessage(content=self.system_prompt)]
         messages.extend(chat_history)
         messages.append(HumanMessage(content=query))
 
-        response = self.llm.invoke(messages)
-        return response.text.strip()
+        try:
+            response = self.llm.invoke(messages)
+            return response.text.strip()
+        except Exception:
+            return query
 
 
 # =============================================================================
@@ -113,6 +152,8 @@ class HybridSearchEngine:
             persist_directory=self.persist_directory,
             collection_metadata={"hnsw:space": "cosine"}
         )
+        self._bm25_retrievers = {}
+        self._query_embedding_cache = {}
         self._refresh_corpus_cache()
 
     def _refresh_corpus_cache(self):
@@ -121,9 +162,15 @@ class HybridSearchEngine:
         self.cached_documents = []
         for text, meta in zip(data.get("documents", []), data.get("metadatas", [])):
             self.cached_documents.append(Document(page_content=text, metadata=meta or {}))
+        self._bm25_retrievers.clear()
 
     def build_bm25_retriever(self, role: str, k: int = 5) -> Optional[BM25Retriever]:
-        """Constructs an in-memory BM25 retriever restricted to the user's role permissions."""
+        """Constructs an in-memory BM25 retriever restricted to the user's role permissions (cached)."""
+        norm_role = RBACManager.normalize_role(role)
+        cache_key = (norm_role, k)
+        if cache_key in self._bm25_retrievers:
+            return self._bm25_retrievers[cache_key]
+
         if RBACManager.is_admin(role):
             authorized_docs = self.cached_documents
         else:
@@ -138,16 +185,27 @@ class HybridSearchEngine:
 
         bm25 = BM25Retriever.from_documents(authorized_docs)
         bm25.k = k
+        self._bm25_retrievers[cache_key] = bm25
         return bm25
 
     def search_dense(self, query: str, role: str, k: int = 5) -> List[Document]:
-        """Performs dense vector retrieval in ChromaDB with role metadata filtering."""
+        """Performs dense vector retrieval in ChromaDB with role metadata filtering and query embedding caching."""
         search_filter = RBACManager.build_chroma_filter(role)
-        if search_filter:
-            retriever = self.db.as_retriever(search_kwargs={"k": k, "filter": search_filter})
-        else:
-            retriever = self.db.as_retriever(search_kwargs={"k": k})
-        return retriever.invoke(query)
+        norm_q = query.strip().lower()
+        try:
+            # Check embedding cache for sub-millisecond retrieval
+            if norm_q in self._query_embedding_cache:
+                query_vec = self._query_embedding_cache[norm_q]
+                return self.db.similarity_search_by_vector(query_vec, k=k, filter=search_filter)
+
+            # Compute and cache embedding vector
+            query_vec = self.embedding_model.embed_query(query)
+            self._query_embedding_cache[norm_q] = query_vec
+            return self.db.similarity_search_by_vector(query_vec, k=k, filter=search_filter)
+        except Exception as e:
+            # Fall back gracefully to BM25 sparse retrieval if network/DNS resolution fails for embedding API
+            print(f"[Search Engine] Network notice: Dense embedding retrieval unavailable ({e}). Continuing with sparse matching.")
+            return []
 
     def search_sparse(self, query: str, role: str, k: int = 5) -> List[Document]:
         """Performs sparse BM25 keyword retrieval filtered by role."""
@@ -166,12 +224,14 @@ class HybridSearchEngine:
         doc_map = {}
 
         for rank, doc in enumerate(dense_docs, 1):
-            key = (doc.metadata.get("source", ""), doc.page_content.strip())
+            source_id = doc.metadata.get("filename") or doc.metadata.get("source") or "doc"
+            key = (source_id, doc.page_content.strip())
             doc_map[key] = doc
             doc_scores[key] = doc_scores.get(key, 0.0) + (1.0 / (rrf_k + rank))
 
         for rank, doc in enumerate(sparse_docs, 1):
-            key = (doc.metadata.get("source", ""), doc.page_content.strip())
+            source_id = doc.metadata.get("filename") or doc.metadata.get("source") or "doc"
+            key = (source_id, doc.page_content.strip())
             doc_map[key] = doc
             doc_scores[key] = doc_scores.get(key, 0.0) + (1.0 / (rrf_k + rank))
 
@@ -218,13 +278,14 @@ class GroundedGenerator:
     FALLBACK_REFUSAL = "I don't have access to this information or it is not available based on your role permissions."
 
     def __init__(self, model_name: str = "gemini-flash-lite-latest"):
-        self.llm = ChatGoogleGenerativeAI(model=model_name, temperature=0.1)
+        self.llm = ChatGoogleGenerativeAI(
+            model=model_name,
+            temperature=0.1,
+            timeout=30.0,
+            max_retries=2
+        )
 
-    def generate(self, query: str, context_docs: List[Document], chat_history: List[Any], role: str) -> str:
-        if not context_docs:
-            return self.FALLBACK_REFUSAL
-
-        # Format context with citation badges
+    def _build_messages(self, query: str, context_docs: List[Document], chat_history: List[Any], role: str) -> List[Any]:
         formatted_chunks = []
         for doc in context_docs:
             dept = doc.metadata.get("access_level", "unknown").upper()
@@ -251,9 +312,42 @@ class GroundedGenerator:
         messages = [SystemMessage(content=system_prompt)]
         messages.extend(chat_history)
         messages.append(HumanMessage(content=user_content))
+        return messages
 
-        response = self.llm.invoke(messages)
-        return response.text.strip()
+    def generate(self, query: str, context_docs: List[Document], chat_history: List[Any], role: str) -> str:
+        if not context_docs:
+            return self.FALLBACK_REFUSAL
+
+        try:
+            messages = self._build_messages(query, context_docs, chat_history, role)
+            response = self.llm.invoke(messages)
+            return response.text.strip()
+        except Exception as e:
+            return f"⚠️ Network Connection Error: Unable to reach Google Gemini API ({e}). Please check your internet connection or DNS settings and try again."
+
+    def stream_generate(self, query: str, context_docs: List[Document], chat_history: List[Any], role: str):
+        if not context_docs:
+            yield self.FALLBACK_REFUSAL
+            return
+
+        try:
+            messages = self._build_messages(query, context_docs, chat_history, role)
+            for chunk in self.llm.stream(messages):
+                text = ""
+                if hasattr(chunk, "text") and chunk.text:
+                    text = chunk.text
+                elif isinstance(chunk.content, str):
+                    text = chunk.content
+                elif isinstance(chunk.content, list):
+                    for item in chunk.content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            text += item.get("text", "")
+                        elif isinstance(item, str):
+                            text += item
+                if text:
+                    yield text
+        except Exception as e:
+            yield f"\n\n⚠️ Network Connection Error: Unable to reach Google Gemini API ({e}). Please verify your network/DNS connection and try again."
 
 
 # =============================================================================
@@ -276,11 +370,30 @@ class UnifiedRAGPipeline:
         self.reranker = NeuralReranker()
         self.generator = GroundedGenerator()
 
+    def reload_corpus(self):
+        """Refreshes the ChromaDB document store and rebuilds BM25 sparse indices after file ingestion."""
+        self.search_engine._refresh_corpus_cache()
+
     def query(self, user_query: str, chat_history: List[Any] = None, role: str = "all_employees",
               initial_k: int = 5, final_k: int = 3, verbose: bool = False) -> Dict[str, Any]:
         
         if chat_history is None:
             chat_history = []
+
+        if not user_query or not user_query.strip():
+            return {
+                "answer": "Please provide a valid question.",
+                "standalone_query": "",
+                "citations": [],
+                "retrieved_docs": [],
+                "timings": {
+                    "contextualization_ms": 0.0,
+                    "retrieval_ms": 0.0,
+                    "reranking_ms": 0.0,
+                    "generation_ms": 0.0,
+                    "total_ms": 0.0
+                }
+            }
 
         start_total = time.time()
         timings = {}
@@ -290,10 +403,13 @@ class UnifiedRAGPipeline:
         standalone_query = self.contextualizer.contextualize(user_query, chat_history)
         timings["contextualization_ms"] = round((time.time() - t0) * 1000, 2)
 
-        # Step 2: Role-Filtered Hybrid Retrieval
+        # Step 2: Role-Filtered Hybrid Retrieval (Parallel Sparse + Dense)
         t0 = time.time()
-        sparse_docs = self.search_engine.search_sparse(standalone_query, role=role, k=initial_k)
-        dense_docs = self.search_engine.search_dense(standalone_query, role=role, k=initial_k)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            future_sparse = executor.submit(self.search_engine.search_sparse, standalone_query, role, initial_k)
+            future_dense = executor.submit(self.search_engine.search_dense, standalone_query, role, initial_k)
+            sparse_docs = future_sparse.result()
+            dense_docs = future_dense.result()
         fused_docs = self.search_engine.reciprocal_rank_fusion(dense_docs, sparse_docs, top_n=initial_k * 2)
         timings["retrieval_ms"] = round((time.time() - t0) * 1000, 2)
 
@@ -331,6 +447,90 @@ class UnifiedRAGPipeline:
 
         return {
             "answer": answer,
+            "standalone_query": standalone_query,
+            "citations": citations,
+            "retrieved_docs": reranked_docs,
+            "timings": timings
+        }
+
+    def stream_query(self, user_query: str, chat_history: List[Any] = None, role: str = "all_employees",
+                     initial_k: int = 5, final_k: int = 3, verbose: bool = False) -> Dict[str, Any]:
+        """
+        Executes contextualization, hybrid retrieval, and reranking synchronously,
+        then returns a streaming token generator for real-time answer generation.
+        """
+        if chat_history is None:
+            chat_history = []
+
+        if not user_query or not user_query.strip():
+            def _empty_stream():
+                yield "Please provide a valid question."
+            return {
+                "stream": _empty_stream(),
+                "standalone_query": "",
+                "citations": [],
+                "retrieved_docs": [],
+                "timings": {
+                    "contextualization_ms": 0.0,
+                    "retrieval_ms": 0.0,
+                    "reranking_ms": 0.0,
+                    "generation_ms": 0.0,
+                    "total_ms": 0.0
+                }
+            }
+
+        start_total = time.time()
+        timings = {}
+
+        # Step 1: Contextualize Query
+        t0 = time.time()
+        standalone_query = self.contextualizer.contextualize(user_query, chat_history)
+        timings["contextualization_ms"] = round((time.time() - t0) * 1000, 2)
+
+        # Step 2: Role-Filtered Hybrid Retrieval (Parallel Sparse + Dense)
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            future_sparse = executor.submit(self.search_engine.search_sparse, standalone_query, role, initial_k)
+            future_dense = executor.submit(self.search_engine.search_dense, standalone_query, role, initial_k)
+            sparse_docs = future_sparse.result()
+            dense_docs = future_dense.result()
+        fused_docs = self.search_engine.reciprocal_rank_fusion(dense_docs, sparse_docs, top_n=initial_k * 2)
+        timings["retrieval_ms"] = round((time.time() - t0) * 1000, 2)
+
+        # Step 3: Cross-Encoder Reranking
+        t0 = time.time()
+        reranked_docs = self.reranker.rerank(standalone_query, fused_docs, top_k=final_k)
+        timings["reranking_ms"] = round((time.time() - t0) * 1000, 2)
+
+        # Extract structured citations
+        citations = []
+        for d in reranked_docs:
+            citations.append({
+                "department": d.metadata.get("access_level", "unknown"),
+                "filename": d.metadata.get("filename", "unknown"),
+                "rerank_score": d.metadata.get("rerank_score", 0.0),
+                "preview": d.page_content[:120].strip()
+            })
+
+        if verbose:
+            print("\n" + "=" * 65)
+            print(f"[VERBOSE TRACE] Role: '{role}' | Standalone Query: '{standalone_query}'")
+            print(f" • BM25 hits: {len(sparse_docs)} | Dense hits: {len(dense_docs)} | Fused: {len(fused_docs)}")
+            print(f" • Top {len(reranked_docs)} Reranked Passages:")
+            for idx, c in enumerate(citations, 1):
+                print(f"   [{idx}] Score: {c['rerank_score']:.4f} | [{c['department'].upper()}] {c['filename']}")
+            print("=" * 65)
+
+        # Step 4: Stream Generator
+        def token_stream():
+            t_gen_start = time.time()
+            for chunk_str in self.generator.stream_generate(user_query, reranked_docs, chat_history, role=role):
+                yield chunk_str
+            timings["generation_ms"] = round((time.time() - t_gen_start) * 1000, 2)
+            timings["total_ms"] = round((time.time() - start_total) * 1000, 2)
+
+        return {
+            "stream": token_stream(),
             "standalone_query": standalone_query,
             "citations": citations,
             "retrieved_docs": reranked_docs,
@@ -504,24 +704,31 @@ def start_interactive_cli(pipeline: UnifiedRAGPipeline, initial_role: str = "all
                 print_help()
                 continue
 
-            # Execute Query through Unified Pipeline
-            result = pipeline.query(
+            # Execute Streaming Query through Unified Pipeline
+            result = pipeline.stream_query(
                 user_query=user_input,
                 chat_history=chat_history,
                 role=current_role,
                 verbose=verbose
             )
 
-            print(f"\nAssistant: {result['answer']}")
+            print("\nAssistant: ", end="", flush=True)
+            accumulated_tokens = []
+            for token in result["stream"]:
+                print(token, end="", flush=True)
+                accumulated_tokens.append(token)
+            full_answer = "".join(accumulated_tokens).strip()
+            print()
 
-            if result["citations"] and result["answer"] != GroundedGenerator.FALLBACK_REFUSAL:
-                top_sources = list({f"[{c['department'].upper()}] {c['filename']}" for c in result["citations"]})
-                print(f"Sources: {', '.join(top_sources)}")
+            if result["citations"] and GroundedGenerator.FALLBACK_REFUSAL not in full_answer:
+                top_sources = list({f"[{c['department'].upper()}] {c['filename']}" for c in result["citations"] if c.get("rerank_score", 0.0) > 0.01})
+                if top_sources:
+                    print(f"Sources: {', '.join(top_sources)}")
             print("-" * 65)
 
             # Update history
             chat_history.append(HumanMessage(content=user_input))
-            chat_history.append(AIMessage(content=result["answer"]))
+            chat_history.append(AIMessage(content=full_answer))
 
         except KeyboardInterrupt:
             print("\nSession interrupted. Goodbye!")

@@ -1,6 +1,13 @@
 import os
 import sys
+import logging
+import warnings
 from dotenv import load_dotenv
+
+# Suppress deprecation and third-party internal warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+
 from langchain_core.documents import Document
 from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
@@ -18,6 +25,10 @@ parent_dir = os.path.dirname(current_dir)
 
 # Load the environment variables from .env at the project root
 load_dotenv(os.path.join(parent_dir, ".env"))
+
+# Harmonize Google API keys to eliminate duplicate key warning spam
+if "GEMINI_API_KEY" in os.environ and "GOOGLE_API_KEY" in os.environ:
+    os.environ.pop("GEMINI_API_KEY", None)
 
 persistent_directory = os.path.join(parent_dir, "chroma_db")
 
@@ -104,14 +115,15 @@ def reciprocal_rank_fusion(dense_docs, sparse_docs, rrf_k: int = 60, top_n: int 
 
     # Score Semantic / Dense Results
     for rank, doc in enumerate(dense_docs, 1):
-        # Create a unique key based on content snippet and source
-        key = (doc.metadata.get("source", ""), doc.page_content.strip())
+        source_id = doc.metadata.get("filename") or doc.metadata.get("source") or "doc"
+        key = (source_id, doc.page_content.strip())
         doc_map[key] = doc
         doc_scores[key] = doc_scores.get(key, 0.0) + (1.0 / (rrf_k + rank))
 
     # Score BM25 / Sparse Results
     for rank, doc in enumerate(sparse_docs, 1):
-        key = (doc.metadata.get("source", ""), doc.page_content.strip())
+        source_id = doc.metadata.get("filename") or doc.metadata.get("source") or "doc"
+        key = (source_id, doc.page_content.strip())
         doc_map[key] = doc
         doc_scores[key] = doc_scores.get(key, 0.0) + (1.0 / (rrf_k + rank))
 
@@ -168,7 +180,12 @@ def hybrid_search_and_rerank(query: str, role: str = "all_employees", initial_k:
     
     # 2. Dense Semantic Search
     semantic_retriever = build_semantic_retriever(role=role, k=initial_k)
-    dense_docs = semantic_retriever.invoke(query)
+    try:
+        dense_docs = semantic_retriever.invoke(query)
+    except Exception as e:
+        if verbose:
+            print(f"[2] Dense Semantic Vector Search unavailable ({e}). Continuing with sparse matching.")
+        dense_docs = []
 
     if verbose:
         print(f"[1] BM25 Keyword Search retrieved: {len(sparse_docs)} candidate chunk(s)")
@@ -195,6 +212,9 @@ def generate_hybrid_answer(query: str, role: str = "all_employees", final_k: int
     """
     End-to-end question answering pipeline using Hybrid Search (BM25 + Semantic) + Reranking.
     """
+    if not query or not query.strip():
+        return "Please provide a valid question."
+
     relevant_documents = hybrid_search_and_rerank(query, role=role, initial_k=5, final_k=final_k, verbose=verbose)
     
     if not relevant_documents:

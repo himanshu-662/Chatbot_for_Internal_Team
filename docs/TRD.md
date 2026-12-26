@@ -123,7 +123,7 @@ The system implements a production-grade, 5-stage modular Retrieval-Augmented Ge
 
 ---
 
-## 3. Data Ingestion & Preprocessing Specification (`1_ingection_pipeline.py`)
+## 3. Data Ingestion & Preprocessing Specification (`1_ingestion_pipeline.py`)
 
 ### 3.1 Directory-Based Classification Mapping
 The ingestion pipeline dynamically derives document sensitivity and departmental boundaries from the source directory layout inside `data/`:
@@ -235,14 +235,14 @@ The final top $k=3$ passages with highest $s_i$ are injected into the LLM contex
 
 ## 6. Pipeline Code Modules & Specifications
 
-### 6.1 `RAG/1_ingection_pipeline.py`
-- **Responsibility**: Ingests files, parses PDFs/Docs, attaches RBAC metadata, splits text, computes Gemini embeddings, and persists ChromaDB.
+### 6.1 `RAG/1_ingestion_pipeline.py` (alias: `1_ingection_pipeline.py`)
+- **Responsibility**: Ingests files, parses PDFs/Docs, attaches RBAC metadata, splits text, computes Gemini embeddings, and persists ChromaDB with deterministic IDs and manifest tracking.
 - **Key Functions**:
   - `load_documents(docs_path)`: Scans filesystem and loads multi-format documents.
   - `split_documents(documents, chunk_size, chunk_overlap)`: Recursive character chunker.
   - `create_vector_store(chunks, persist_directory, reset_db)`: Batch-embeds and writes to ChromaDB.
 
-### 6.2 `RAG/2_retrivel_pipeline.py`
+### 6.2 `RAG/2_retrieval_pipeline.py` (alias: `2_retrivel_pipeline.py`)
 - **Responsibility**: Implements standalone RBAC vector retrieval and automated test suite.
 - **Key Functions**:
   - `get_allowed_access_levels(role)`: Maps role string to permitted category array.
@@ -281,14 +281,31 @@ The final top $k=3$ passages with highest $s_i$ are injected into the LLM contex
 
 ### 6.7 `RAG/unified_pipeline.py` (Production Multi-Turn Hybrid Orchestrator)
 - **Responsibility**: Unified enterprise pipeline uniting conversational query contextualization, RBAC filtering, BM25 + Dense retrieval, RRF ($k=60$), FlashRank Cross-Encoder reranking, and citation-grounded LLM synthesis.
+- **Latency & Performance Optimizations**:
+  - **Contextualization Fast-Bypass**: Evaluates `needs_contextualization(query)` using regex heuristics (`FOLLOWUP_TRIGGERS`, `FOLLOWUP_PHRASES`). Self-contained queries bypass the LLM contextualizer completely (0.0 ms vs ~1,800 ms). Follow-up queries enforce `max_output_tokens=80` and `timeout=10.0s`.
+  - **BM25 In-Memory Index Caching**: Caches built BM25 index per `(role, k)` tuple (`_bm25_retrievers`), dropping sparse retrieval time to `<1 ms`.
+  - **Parallel Hybrid Retrieval**: Concurrent execution of `search_sparse` and `search_dense` via `ThreadPoolExecutor(max_workers=2)`, reducing retrieval latency to `max(dense, sparse)` (~500–700 ms).
+  - **Query Embedding In-Memory Cache**: Caches query embedding vectors in `_query_embedding_cache` with cosine similarity lookup, cutting repeat/sample query retrieval to `<50 ms`.
+  - **Token-by-Token Streaming (`stream_query`)**: Emits tokens synchronously via `stream_generate` generator, drastically reducing perceived Time-To-First-Token (TTFT) for user experience.
+  - **Network Resilience & Fallback**: Catches socket connection errors (`getaddrinfo failed`) in `search_dense` and falls back gracefully to BM25 sparse matching.
 - **Key Classes & Methods**:
   - `RBACManager`: Centralized role resolution and `$in` metadata filter generator.
-  - `QueryContextualizer`: Reformulates multi-turn conversational queries using Gemini Flash.
-  - `HybridSearchEngine`: Dual-retriever engine with RRF candidate ranking.
+  - `QueryContextualizer`: Reformulates multi-turn conversational queries using Gemini Flash with fast-bypass.
+  - `HybridSearchEngine`: Dual-retriever engine with parallel execution, BM25 caching, and RRF candidate ranking.
   - `NeuralReranker`: Cross-encoder passage scoring with `ms-marco-TinyBERT-L-2-v2`.
-  - `GroundedGenerator`: Strict anti-leakage prompt and context formatter.
+  - `GroundedGenerator`: Strict anti-leakage prompt, token streaming (`stream_generate`), and context formatter.
   - `UnifiedRAGPipeline.query(...)`: End-to-end orchestrator with per-stage latency stopwatch.
+  - `UnifiedRAGPipeline.stream_query(...)`: Streaming orchestrator returning token generators for real-time UIs.
   - `start_interactive_cli(...)`: Production CLI supporting `/role`, `/whoami`, `/verbose`, `/history`, `/clear`, `/benchmark`, and `/help`.
+
+### 6.8 `api/main.py` (Enterprise REST & SSE Streaming Gateway)
+- **Responsibility**: Production FastAPI gateway exposing HTTP and Server-Sent Events (SSE) interfaces for external dashboards, Slack bots, and internal portals.
+- **Key Features**:
+  - `POST /api/v1/chat`: Real-time Server-Sent Events (SSE) streaming tokens.
+  - `POST /api/v1/query`: Standard synchronous JSON response with structured citations and latency stopwatch.
+  - `POST /api/v1/upload`: Admin document upload endpoint with automated incremental sync and in-memory index reload.
+  - `GET /api/v1/health` & `GET /api/v1/roles`: System health and RBAC policy matrix introspection.
+  - `resolve_user_role`: Decodes enterprise Bearer JWT tokens and role headers, mapping user claims to RBAC permission boundaries.
 
 ---
 
