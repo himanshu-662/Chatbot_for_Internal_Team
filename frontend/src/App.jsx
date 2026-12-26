@@ -6,7 +6,6 @@ import {
   Send,
   Square,
   Download,
-  Upload,
   FolderOpen,
   Sun,
   Moon,
@@ -15,41 +14,53 @@ import {
   ArrowRight,
   Lock,
   Check,
+  Search,
+  Pencil,
+  LogOut,
+  Settings,
 } from 'lucide-react';
 import { ROLE_META, SAMPLE_QUERIES, DEPT_OPTIONS } from './constants';
-import { fetchHealth, fetchRoles, streamChat, submitFeedback } from './api';
+import {
+  getToken,
+  clearToken,
+  fetchMe,
+  fetchHealth,
+  fetchRoles,
+  listSessions,
+  createSession,
+  renameSession,
+  deleteSession,
+  fetchSessionMessages,
+  streamChat,
+  submitFeedback,
+} from './api';
+import AuthScreen from './components/AuthScreen';
 import MessageBubble from './components/MessageBubble';
-import UploadModal from './components/UploadModal';
 import DocumentsModal from './components/DocumentsModal';
+import AdminConsoleModal from './components/AdminConsoleModal';
 
-const STORAGE_KEY = 'dms_internal_docs_sessions_v4';
 const THEME_KEY = 'dms_internal_docs_theme_v4';
 
-function makeThread(title = 'New chat') {
-  return {
-    id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    title,
-    messages: [],
-  };
-}
-
-function loadSessions() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-  } catch (_) {
-    // ignore
-  }
-  return [makeThread('New chat')];
+function getInitials(name = 'U') {
+  return name
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('');
 }
 
 export default function App() {
-  const [sessions, setSessions] = useState(loadSessions);
-  const [activeId, setActiveId] = useState(() => loadSessions()[0].id);
-  const [role, setRole] = useState('all_employees');
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState(null);
+  const [simulatedRole, setSimulatedRole] = useState(null);
+
+  const [sessions, setSessions] = useState([]);
+  const [activeId, setActiveId] = useState('');
+  const [messages, setMessages] = useState([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editingId, setEditingId] = useState('');
+  const [editingTitle, setEditingTitle] = useState('');
+
   const [rolesMatrix, setRolesMatrix] = useState({
     all_employees: ['public'],
     engineering: ['public', 'engineering'],
@@ -64,8 +75,8 @@ export default function App() {
   const [showTimings, setShowTimings] = useState(true);
   const [theme, setTheme] = useState(() => localStorage.getItem(THEME_KEY) || 'light');
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [showUpload, setShowUpload] = useState(false);
   const [showDocs, setShowDocs] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
   const [feedbackMap, setFeedbackMap] = useState({});
   const [toast, setToast] = useState('');
 
@@ -73,14 +84,20 @@ export default function App() {
   const bottomRef = useRef(null);
   const inputRef = useRef(null);
 
+  const isActualAdmin = user?.role === 'admin';
+  const effectiveRole = (isActualAdmin && simulatedRole) || user?.role || 'all_employees';
+  const roleInfo = ROLE_META[effectiveRole] || ROLE_META.all_employees;
+  const allowedTiers = rolesMatrix[effectiveRole] || ['public'];
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeId) || sessions[0],
+    () => sessions.find((s) => s.id === activeId) || null,
     [sessions, activeId]
   );
 
-  const roleInfo = ROLE_META[role] || ROLE_META.all_employees;
-  const allowedTiers = rolesMatrix[role] || ['public'];
-  const isAdmin = role === 'admin';
+  const filteredSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter((s) => s.title.toLowerCase().includes(q));
+  }, [sessions, searchQuery]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -88,28 +105,28 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions));
-    } catch (_) {
-      // ignore
-    }
-  }, [sessions]);
-
-  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSession?.messages?.length, isStreaming]);
+  }, [messages.length, isStreaming]);
 
-  // Ctrl+K / Cmd+K focuses the prompt input
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         inputRef.current?.focus();
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        if (user) handleNewChat();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [user]);
+
+  const notify = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 2300);
+  };
 
   const refreshStatus = async () => {
     try {
@@ -121,68 +138,146 @@ export default function App() {
     }
   };
 
+  const loadWorkspace = async () => {
+    const sessRes = await listSessions();
+    let list = sessRes.sessions || [];
+    if (list.length === 0) {
+      const created = await createSession('New chat');
+      list = [created.session];
+    }
+    setSessions(list);
+    setActiveId(list[0].id);
+    const msgRes = await fetchSessionMessages(list[0].id);
+    setMessages(msgRes.messages || []);
+  };
+
+  // Restore session from stored JWT on initial load
   useEffect(() => {
-    refreshStatus();
-    const timer = setInterval(refreshStatus, 30000);
-    return () => clearInterval(timer);
+    (async () => {
+      await refreshStatus();
+      if (getToken()) {
+        try {
+          const me = await fetchMe();
+          setUser(me.user);
+          await loadWorkspace();
+        } catch (_) {
+          clearToken();
+        }
+      }
+      setAuthReady(true);
+    })();
   }, []);
 
-  const notify = (msg) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 2200);
+  const handleAuthenticated = async (authedUser) => {
+    setUser(authedUser);
+    setSimulatedRole(null);
+    await loadWorkspace();
+    notify(`Signed in as ${authedUser.full_name}`);
   };
 
-  const handleNewChat = () => {
-    const t = makeThread('New chat');
-    setSessions((prev) => [t, ...prev]);
-    setActiveId(t.id);
+  const handleLogout = () => {
+    clearToken();
+    setUser(null);
+    setSimulatedRole(null);
+    setSessions([]);
+    setActiveId('');
+    setMessages([]);
+    setFeedbackMap({});
+  };
+
+  const selectSession = async (id) => {
+    if (id === activeId) {
+      setSidebarOpen(false);
+      return;
+    }
+    setActiveId(id);
     setSidebarOpen(false);
-    setTimeout(() => inputRef.current?.focus(), 50);
+    try {
+      const res = await fetchSessionMessages(id);
+      setMessages(res.messages || []);
+    } catch (_) {
+      notify('Could not load messages');
+    }
   };
 
-  const handleDelete = (id, e) => {
+  const handleNewChat = async () => {
+    try {
+      const res = await createSession('New chat');
+      setSessions((prev) => [res.session, ...prev]);
+      setActiveId(res.session.id);
+      setMessages([]);
+      setSidebarOpen(false);
+      setTimeout(() => inputRef.current?.focus(), 40);
+    } catch (_) {
+      notify('Could not create chat');
+    }
+  };
+
+  const handleDelete = async (id, e) => {
     e.stopPropagation();
-    if (sessions.length <= 1) return;
-    const next = sessions.filter((s) => s.id !== id);
-    setSessions(next);
-    if (activeId === id) setActiveId(next[0].id);
+    try {
+      await deleteSession(id);
+      const remaining = sessions.filter((s) => s.id !== id);
+      if (remaining.length === 0) {
+        const res = await createSession('New chat');
+        setSessions([res.session]);
+        setActiveId(res.session.id);
+        setMessages([]);
+      } else {
+        setSessions(remaining);
+        if (activeId === id) {
+          setActiveId(remaining[0].id);
+          const m = await fetchSessionMessages(remaining[0].id);
+          setMessages(m.messages || []);
+        }
+      }
+    } catch (_) {
+      notify('Failed to delete chat');
+    }
   };
 
-  const patchSession = (id, fn) => {
-    setSessions((prev) => prev.map((s) => (s.id === id ? fn(s) : s)));
+  const commitRename = async (id) => {
+    const trimmed = editingTitle.trim();
+    setEditingId('');
+    if (!trimmed) return;
+    try {
+      const res = await renameSession(id, trimmed);
+      setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: res.session.title } : s)));
+    } catch (_) {
+      notify('Rename failed');
+    }
   };
 
   const handleSend = async (override) => {
     const query = (override ?? input).trim();
-    if (!query || isStreaming || !activeSession) return;
+    if (!query || isStreaming || !activeId) return;
 
-    const sid = activeSession.id;
-    const userMsg = { id: `u_${Date.now()}`, role: 'user', content: query };
-    const asstId = `a_${Date.now() + 1}`;
-    const asstMsg = {
-      id: asstId,
-      role: 'assistant',
-      content: '',
-      citations: [],
-      timings: null,
-      standalone_query: '',
-      streaming: true,
-    };
-
-    const history = activeSession.messages
+    const history = messages
       .filter((m) => !m.isError && (m.role === 'user' || m.role === 'assistant'))
       .map((m) => ({ role: m.role, content: m.content }));
 
-    patchSession(sid, (s) => ({
-      ...s,
-      title:
-        s.messages.length === 0
-          ? query.length > 36
-            ? `${query.slice(0, 36)}...`
-            : query
-          : s.title,
-      messages: [...s.messages, userMsg, asstMsg],
-    }));
+    const tempUserId = `u_${Date.now()}`;
+    const tempAsstId = `a_${Date.now() + 1}`;
+    setMessages((prev) => [
+      ...prev,
+      { id: tempUserId, role: 'user', content: query },
+      {
+        id: tempAsstId,
+        role: 'assistant',
+        content: '',
+        citations: [],
+        timings: null,
+        standalone_query: '',
+        streaming: true,
+      },
+    ]);
+
+    if (activeSession?.title === 'New chat') {
+      const nextTitle = query.length > 38 ? `${query.slice(0, 38)}...` : query;
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeId ? { ...s, title: nextTitle } : s))
+      );
+    }
 
     setInput('');
     if (inputRef.current) inputRef.current.style.height = 'auto';
@@ -194,94 +289,98 @@ export default function App() {
     try {
       await streamChat({
         query,
-        role,
+        sessionId: activeId,
+        role: isActualAdmin ? effectiveRole : null,
         chatHistory: history,
         signal: controller.signal,
         onMetadata: (evt) => {
-          patchSession(sid, (s) => ({
-            ...s,
-            messages: s.messages.map((m) =>
-              m.id === asstId
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempAsstId
                 ? {
                     ...m,
                     standalone_query: evt.standalone_query || '',
                     citations: evt.citations || [],
                   }
                 : m
-            ),
-          }));
+            )
+          );
         },
         onToken: (token) => {
-          patchSession(sid, (s) => ({
-            ...s,
-            messages: s.messages.map((m) =>
-              m.id === asstId ? { ...m, content: m.content + token } : m
-            ),
-          }));
+          setMessages((prev) =>
+            prev.map((m) => (m.id === tempAsstId ? { ...m, content: m.content + token } : m))
+          );
         },
         onDone: (evt) => {
-          patchSession(sid, (s) => ({
-            ...s,
-            messages: s.messages.map((m) =>
-              m.id === asstId ? { ...m, timings: evt.timings || null, streaming: false } : m
-            ),
-          }));
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempAsstId
+                ? {
+                    ...m,
+                    id: evt.assistant_message_id || m.id,
+                    timings: evt.timings || null,
+                    streaming: false,
+                  }
+                : m
+            )
+          );
         },
       });
     } catch (err) {
-      patchSession(sid, (s) => ({
-        ...s,
-        messages: s.messages.map((m) =>
-          m.id === asstId
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === tempAsstId
             ? err.name === 'AbortError'
               ? { ...m, streaming: false, content: m.content || 'Stopped.' }
               : { ...m, streaming: false, isError: true, content: `Request failed: ${err.message}` }
             : m
-        ),
-      }));
+        )
+      );
     } finally {
       setIsStreaming(false);
       abortRef.current = null;
-      patchSession(sid, (s) => ({
-        ...s,
-        messages: s.messages.map((m) => (m.id === asstId ? { ...m, streaming: false } : m)),
-      }));
+      setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, streaming: false } : m)));
     }
+  };
+
+  const handleRegenerate = () => {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    if (lastUser) handleSend(lastUser.content);
   };
 
   const handleFeedback = async (msg, rating) => {
     setFeedbackMap((prev) => ({ ...prev, [msg.id]: rating }));
-    const idx = activeSession.messages.findIndex((m) => m.id === msg.id);
-    const prevUser = idx > 0 ? activeSession.messages[idx - 1]?.content || '' : '';
+    const idx = messages.findIndex((m) => m.id === msg.id);
+    const prevUser = idx > 0 ? messages[idx - 1]?.content || '' : '';
     try {
       await submitFeedback({
         messageId: msg.id,
         rating,
         query: prevUser,
         answer: msg.content,
-        role,
+        role: effectiveRole,
         citations: msg.citations || [],
         timings: msg.timings || {},
       });
-      notify(rating === 'thumbs_up' ? 'Marked helpful' : 'Saved for review');
+      notify(rating === 'thumbs_up' ? 'Marked helpful' : 'Saved for admin review');
     } catch (_) {
       notify('Could not save feedback');
     }
   };
 
   const handleExport = (fmt) => {
-    const msgs = activeSession?.messages || [];
-    if (!msgs.length) return;
+    if (!messages.length) return;
     const stamp = new Date().toISOString().slice(0, 10);
+    const title = activeSession?.title || 'chat';
     const content =
       fmt === 'md'
         ? [
-            `# DMS Solutions — ${activeSession.title}`,
-            `Role: ${role}`,
+            `# DMS Solutions — ${title}`,
+            `User: ${user.email} (${effectiveRole})`,
             '',
-            ...msgs.map((m) => `**${m.role === 'user' ? 'You' : 'Assistant'}:**\n\n${m.content}\n`),
+            ...messages.map((m) => `**${m.role === 'user' ? 'You' : 'Assistant'}:**\n\n${m.content}\n`),
           ].join('\n')
-        : JSON.stringify({ role, title: activeSession.title, messages: msgs }, null, 2);
+        : JSON.stringify({ title, role: effectiveRole, user: user.email, messages }, null, 2);
 
     const blob = new Blob([content], {
       type: fmt === 'md' ? 'text/markdown' : 'application/json',
@@ -294,7 +393,20 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const prompts = SAMPLE_QUERIES[role] || SAMPLE_QUERIES.all_employees;
+  if (!authReady) {
+    return (
+      <div className="auth-page">
+        <div className="muted-sm">Loading workspace...</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  }
+
+  const prompts = SAMPLE_QUERIES[effectiveRole] || SAMPLE_QUERIES.all_employees;
+  const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
 
   return (
     <div className="app-shell">
@@ -318,77 +430,111 @@ export default function App() {
 
         <div className="sidebar-body">
           <div className="nav-group">
-            <div className="nav-label">Role</div>
-            <select
-              className="role-select"
-              value={role}
-              onChange={(e) => {
-                setRole(e.target.value);
-                notify(`Switched to ${ROLE_META[e.target.value]?.label || e.target.value}`);
-              }}
-            >
-              {Object.entries(ROLE_META).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="nav-group">
-            <div className="nav-label">Chats</div>
             <button className="nav-btn primary" onClick={handleNewChat}>
               <Plus size={14} />
               New chat
             </button>
-            {sessions.map((s) => (
+            <div className="search-input-wrap">
+              <Search size={13} />
+              <input
+                className="search-input"
+                placeholder="Search chats..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="nav-group">
+            <div className="nav-label">
+              <span>Chats</span>
+              <span>{filteredSessions.length}</span>
+            </div>
+            {filteredSessions.map((s) => (
               <div
                 key={s.id}
                 className={`thread-row ${s.id === activeId ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveId(s.id);
-                  setSidebarOpen(false);
-                }}
+                onClick={() => selectSession(s.id)}
               >
-                <span className="thread-name">{s.title}</span>
-                {sessions.length > 1 && (
-                  <button
-                    className="icon-btn-sm"
-                    onClick={(e) => handleDelete(s.id, e)}
-                    title="Delete chat"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                {editingId === s.id ? (
+                  <input
+                    className="rename-input"
+                    autoFocus
+                    value={editingTitle}
+                    onChange={(e) => setEditingTitle(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onBlur={() => commitRename(s.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitRename(s.id);
+                      if (e.key === 'Escape') setEditingId('');
+                    }}
+                  />
+                ) : (
+                  <>
+                    <span className="thread-name">{s.title}</span>
+                    <span className="thread-actions">
+                      <button
+                        className="icon-btn-sm"
+                        title="Rename"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingId(s.id);
+                          setEditingTitle(s.title);
+                        }}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        className="icon-btn-sm"
+                        title="Delete"
+                        onClick={(e) => handleDelete(s.id, e)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </span>
+                  </>
                 )}
               </div>
             ))}
           </div>
 
+          {isActualAdmin && (
+            <div className="nav-group">
+              <div className="nav-label">Simulate role (Admin)</div>
+              <select
+                className="role-select"
+                value={effectiveRole}
+                onChange={(e) => {
+                  setSimulatedRole(e.target.value);
+                  notify(`Viewing as ${ROLE_META[e.target.value]?.label}`);
+                }}
+              >
+                {Object.entries(ROLE_META).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="nav-group">
-            <div className="nav-label">Library</div>
+            <div className="nav-label">Tools</div>
             <button className="nav-btn" onClick={() => setShowDocs(true)}>
               <FolderOpen size={14} />
-              Browse accessible docs
+              Accessible documents
             </button>
-            {isAdmin && (
-              <button className="nav-btn" onClick={() => setShowUpload(true)}>
-                <Upload size={14} />
-                Upload document
+            {isActualAdmin && (
+              <button className="nav-btn" onClick={() => setShowAdmin(true)}>
+                <Settings size={14} />
+                Admin console
               </button>
             )}
-            <button
-              className="nav-btn"
-              disabled={!activeSession?.messages?.length}
-              onClick={() => handleExport('md')}
-            >
+            <button className="nav-btn" disabled={!messages.length} onClick={() => handleExport('md')}>
               <Download size={14} />
               Export Markdown
             </button>
-            <button
-              className="nav-btn"
-              disabled={!activeSession?.messages?.length}
-              onClick={() => handleExport('json')}
-            >
+            <button className="nav-btn" disabled={!messages.length} onClick={() => handleExport('json')}>
               <Download size={14} />
               Export JSON
             </button>
@@ -408,6 +554,19 @@ export default function App() {
             Timings {showTimings ? 'on' : 'off'}
           </button>
         </div>
+
+        <div className="profile-card">
+          <div className="profile-info">
+            <div className="avatar-circle">{getInitials(user.full_name)}</div>
+            <div style={{ minWidth: 0 }}>
+              <div className="profile-name">{user.full_name}</div>
+              <div className="profile-email">{user.email}</div>
+            </div>
+          </div>
+          <button className="btn btn-ghost btn-icon" onClick={handleLogout} title="Sign out">
+            <LogOut size={15} />
+          </button>
+        </div>
       </aside>
 
       <main className="main">
@@ -419,13 +578,14 @@ export default function App() {
             >
               <Menu size={17} />
             </button>
-            <span className="topbar-title">{activeSession?.title}</span>
+            <span className="topbar-title">{activeSession?.title || 'Internal Docs'}</span>
           </div>
 
           <div className="topbar-right">
             <span className="role-tag">
               <Lock size={11} />
               {roleInfo.label}
+              {isActualAdmin && simulatedRole && simulatedRole !== 'admin' ? ' (preview)' : ''}
             </span>
             <button
               className="btn btn-ghost btn-icon"
@@ -439,18 +599,18 @@ export default function App() {
 
         <div className="feed">
           <div className="feed-inner">
-            {activeSession?.messages?.length === 0 ? (
+            {messages.length === 0 ? (
               <div className="empty">
                 <h1>Search internal docs</h1>
                 <p className="empty-sub">
-                  Signed in as <strong>{roleInfo.label}</strong>. Answers are pulled only from
-                  documents your role can read, with links back to each source file.
+                  Signed in as <strong>{user.full_name}</strong> ({roleInfo.label}). Answers come
+                  only from folders your role can access, persisted to your account history.
                 </p>
 
                 <div className="access-row">
                   <span className="access-label">Folders:</span>
                   {DEPT_OPTIONS.map((dept) => {
-                    const ok = isAdmin || allowedTiers.includes(dept);
+                    const ok = effectiveRole === 'admin' || allowedTiers.includes(dept);
                     return (
                       <span key={dept} className={`folder-chip ${ok ? 'ok' : ''}`}>
                         {ok ? <Check size={10} /> : <Lock size={10} />}
@@ -476,14 +636,16 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              activeSession.messages.map((msg) => (
+              messages.map((msg) => (
                 <MessageBubble
                   key={msg.id}
                   message={msg}
                   isStreaming={Boolean(msg.streaming)}
+                  isLastAssistant={msg.id === lastAssistantId}
                   showDiagnosticsDefault={showTimings}
                   feedback={feedbackMap[msg.id]}
                   onFeedback={handleFeedback}
+                  onRegenerate={handleRegenerate}
                 />
               ))
             )}
@@ -531,24 +693,24 @@ export default function App() {
             )}
           </div>
           <div className="composer-meta">
-            <span>Enter to send · Shift+Enter for newline · Ctrl+K to focus</span>
-            <span>Access filtered before generation</span>
+            <span>Enter to send · Shift+Enter newline · Ctrl+K focus · Ctrl+Shift+O new chat</span>
+            <span>SQLite-backed history · JWT RBAC</span>
           </div>
         </div>
       </main>
 
-      {showUpload && (
-        <UploadModal
-          role={role}
-          onClose={() => setShowUpload(false)}
-          onUploaded={() => {
+      {showDocs && <DocumentsModal role={effectiveRole} onClose={() => setShowDocs(false)} />}
+
+      {showAdmin && (
+        <AdminConsoleModal
+          currentUser={user}
+          onClose={() => setShowAdmin(false)}
+          onDataChanged={() => {
             refreshStatus();
-            notify('Document indexed');
+            notify('Index updated');
           }}
         />
       )}
-
-      {showDocs && <DocumentsModal role={role} onClose={() => setShowDocs(false)} />}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

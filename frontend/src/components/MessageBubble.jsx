@@ -8,15 +8,39 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  RotateCcw,
 } from 'lucide-react';
 import { FALLBACK_REFUSAL } from '../constants';
+
+function CodeBlock({ children }) {
+  const [copied, setCopied] = useState(false);
+  const text = String(children).replace(/\n$/, '');
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  };
+  return (
+    <div className="code-wrap">
+      <button type="button" className="code-copy" onClick={handleCopy}>
+        {copied ? <Check size={12} /> : <Copy size={12} />}
+        <span>{copied ? 'Copied' : 'Copy'}</span>
+      </button>
+      <pre>
+        <code>{children}</code>
+      </pre>
+    </div>
+  );
+}
 
 export default function MessageBubble({
   message,
   isStreaming,
+  isLastAssistant,
   showDiagnosticsDefault,
   feedback,
   onFeedback,
+  onRegenerate,
 }) {
   const [openSources, setOpenSources] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -47,7 +71,13 @@ export default function MessageBubble({
           message.content
         ) : (
           <>
-            <ReactMarkdown>{message.content || ''}</ReactMarkdown>
+            <ReactMarkdown
+              components={{
+                pre: ({ children }) => <CodeBlock>{children?.props?.children ?? children}</CodeBlock>,
+              }}
+            >
+              {message.content || ''}
+            </ReactMarkdown>
             {isStreaming && <span className="cursor" />}
           </>
         )}
@@ -77,6 +107,11 @@ export default function MessageBubble({
             )}
 
             <div className="fb-wrap">
+              {isLastAssistant && onRegenerate && (
+                <button className="fb-btn" onClick={onRegenerate} title="Regenerate response">
+                  <RotateCcw size={13} />
+                </button>
+              )}
               <button className="fb-btn" onClick={handleCopy} title="Copy">
                 {copied ? <Check size={13} /> : <Copy size={13} />}
               </button>

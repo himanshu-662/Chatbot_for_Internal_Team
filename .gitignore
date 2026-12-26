@@ -15,9 +15,10 @@ __pycache__/
 *.so
 .pytest_cache/
 
-# Local Vector Database & Caches
+# Local Vector Database, SQLite & Caches
 chroma_db/
 backend/chroma_db/
+backend/data_store/
 backend/logs/
 .cache/
 

@@ -1,7 +1,8 @@
 import os
 import sys
 import json
-import time
+import uuid
+import sqlite3
 import logging
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -11,27 +12,30 @@ from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-# Ensure parent directory is on sys.path
+# Ensure backend directory is on sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
+project_root = os.path.dirname(parent_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from RAG.unified_pipeline import UnifiedRAGPipeline, RBACManager, GroundedGenerator
+from RAG.unified_pipeline import UnifiedRAGPipeline, RBACManager
 from RAG.incremental_ingestion import sync_incremental_ingestion
+from api import db as database
+from api.auth import create_access_token, decode_access_token
 
-# Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("enterprise_rag_api")
 
-# Initialize FastAPI application
+# Initialize SQLite database and seed default accounts
+database.init_db()
+
 app = FastAPI(
     title="DMS Solutions — Enterprise RBAC Knowledge API",
-    description="Production REST & SSE Streaming Gateway for Enterprise Role-Based Internal Retrieval-Augmented Generation.",
-    version="1.0.0"
+    description="Authenticated FastAPI REST & SSE Streaming Gateway backed by SQLite and ChromaDB.",
+    version="2.0.0",
 )
 
-# Enable CORS for internal frontend portals, Slack bots, and dashboards
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -40,7 +44,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Singleton pipeline instance
 _pipeline: Optional[UnifiedRAGPipeline] = None
 
 def get_pipeline() -> UnifiedRAGPipeline:
@@ -50,86 +53,90 @@ def get_pipeline() -> UnifiedRAGPipeline:
         _pipeline = UnifiedRAGPipeline()
     return _pipeline
 
-# =============================================================================
-# ENTERPRISE AUTHENTICATION & ROLE EXTRACTION (JWT / BEARER / HEADER)
-# =============================================================================
-def resolve_user_role(
-    x_user_role: Optional[str] = Header(None, description="Direct role override for dev/testing"),
-    authorization: Optional[str] = Header(None, description="Bearer JWT token from Okta/Azure AD/OIDC")
-) -> str:
-    """
-    Extracts and validates user role entitlement from incoming Enterprise JWT token or role header.
-    In production, this decodes and verifies OIDC/SAML claims (e.g. claims['department'] or claims['roles']).
-    """
-    # 1. Direct role override (Development & Internal Testing)
-    if x_user_role:
-        norm = RBACManager.normalize_role(x_user_role)
-        if norm in RBACManager.ROLE_PERMISSIONS:
-            return norm
 
-    # 2. Bearer Token parsing (Mock / Enterprise OIDC JWT)
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split("Bearer ", 1)[1].strip()
-        # Simulated JWT payload extraction:
-        # e.g. token can be a base64/json string like '{"role":"engineering"}' or a test token name
-        token_role_map = {
-            "token_admin": "admin",
-            "token_mgmt": "management",
-            "token_eng": "engineering",
-            "token_hr": "hr",
-            "token_fin": "finance",
-            "token_employee": "all_employees"
-        }
-        if token in token_role_map:
-            return token_role_map[token]
-        
-        try:
-            # Check if token is json-encoded claims
-            payload = json.loads(token)
-            role = payload.get("role") or payload.get("department")
-            if role and RBACManager.normalize_role(role) in RBACManager.ROLE_PERMISSIONS:
-                return RBACManager.normalize_role(role)
-        except Exception:
-            pass
+AUDIT_LOG_DIR = "/tmp/dms_logs" if os.environ.get("VERCEL") else os.path.join(parent_dir, "logs")
+os.makedirs(AUDIT_LOG_DIR, exist_ok=True)
+AUDIT_LOG_FILE = os.path.join(AUDIT_LOG_DIR, "audit_feedback.jsonl")
 
-    # Default fallback to least privileged tier
+
+# =============================================================================
+# AUTHENTICATION & AUTHORIZATION DEPENDENCIES
+# =============================================================================
+def get_optional_user(
+    authorization: Optional[str] = Header(None, description="Bearer JWT token"),
+) -> Optional[Dict[str, Any]]:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.split("Bearer ", 1)[1].strip()
+    payload = decode_access_token(token)
+    if not payload:
+        return None
+    return database.get_user_by_id(payload.get("sub", ""))
+
+
+def get_current_user(
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+) -> Dict[str, Any]:
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please sign in.",
+        )
+    return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if not RBACManager.is_admin(user["role"]):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Administrator privileges required.",
+        )
+    return user
+
+
+def resolve_effective_role(user: Optional[Dict[str, Any]], requested_role: Optional[str] = None) -> str:
+    """
+    Strictly enforces authenticated user role from SQLite.
+    Only authenticated 'admin' accounts may simulate another role view.
+    """
+    if user:
+        if RBACManager.is_admin(user["role"]) and requested_role:
+            norm = RBACManager.normalize_role(requested_role)
+            if norm in RBACManager.ROLE_PERMISSIONS:
+                return norm
+        return RBACManager.normalize_role(user["role"])
+    # Unauthenticated fallback is always least-privileged
     return "all_employees"
 
 
 # =============================================================================
-# REQUEST & RESPONSE SCHEMAS
+# SCHEMAS
 # =============================================================================
+class RegisterRequest(BaseModel):
+    email: str = Field(..., min_length=4)
+    full_name: str = Field(..., min_length=2, max_length=80)
+    password: str = Field(..., min_length=6)
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+class SessionCreateRequest(BaseModel):
+    title: Optional[str] = "New chat"
+
+class SessionRenameRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+class RoleUpdateRequest(BaseModel):
+    role: str
+
 class QueryRequest(BaseModel):
-    query: str = Field(..., description="User question to answer", example="What is the standard base salary range for Level 4 Lead Engineers?")
-    role: Optional[str] = Field(None, description="Optional role override (defaults to authenticated role)", example="hr")
-    chat_history: Optional[List[Dict[str, str]]] = Field(default=[], description="Previous multi-turn messages [{'role': 'user', 'content': '...'}, {'role': 'assistant', 'content': '...'}]")
-    initial_k: Optional[int] = Field(default=5, description="Candidates per retriever (dense and sparse)")
-    final_k: Optional[int] = Field(default=3, description="Final cross-encoder passages passed to LLM")
-
-class CitationSchema(BaseModel):
-    department: str
-    filename: str
-    rerank_score: float
-    preview: str
-
-class QueryResponse(BaseModel):
-    answer: str
-    standalone_query: str
-    role_used: str
-    authorized_tiers: List[str]
-    citations: List[CitationSchema]
-    timings: Dict[str, float]
-
-class RoleInfoResponse(BaseModel):
-    roles: Dict[str, List[str]]
-    description: str
-
-class UploadResponse(BaseModel):
-    status: str
-    filename: str
-    department: str
-    chunks_indexed: int
-    message: str
+    query: str
+    session_id: Optional[str] = None
+    role: Optional[str] = None
+    chat_history: Optional[List[Dict[str, str]]] = Field(default=[])
+    initial_k: Optional[int] = 5
+    final_k: Optional[int] = 3
 
 class FeedbackRequest(BaseModel):
     message_id: str
@@ -140,57 +147,116 @@ class FeedbackRequest(BaseModel):
     citations: Optional[List[Dict[str, Any]]] = []
     timings: Optional[Dict[str, Any]] = {}
 
-AUDIT_LOG_DIR = "/tmp/dms_logs" if os.environ.get("VERCEL") else os.path.join(parent_dir, "logs")
-os.makedirs(AUDIT_LOG_DIR, exist_ok=True)
-AUDIT_LOG_FILE = os.path.join(AUDIT_LOG_DIR, "audit_feedback.jsonl")
-
 
 # =============================================================================
-# ENDPOINTS
+# SYSTEM & PUBLIC METADATA
 # =============================================================================
 @app.get("/", tags=["System"])
 def root():
     return {
         "system": "DMS Solutions Enterprise RBAC Knowledge API",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "status": "online",
-        "docs_url": "/docs"
+        "auth": "jwt+sqlite",
+        "docs_url": "/docs",
     }
 
 @app.get("/api/v1/health", tags=["System"])
 def health_check(pipeline: UnifiedRAGPipeline = Depends(get_pipeline)):
-    corpus_size = len(pipeline.search_engine.cached_documents)
     return {
         "status": "healthy",
-        "timestamp": datetime.now().isoformat(),
-        "vector_corpus_documents": corpus_size,
-        "available_roles": list(RBACManager.ROLE_PERMISSIONS.keys())
+        "timestamp": datetime.utcnow().isoformat(),
+        "vector_corpus_documents": len(pipeline.search_engine.cached_documents),
+        "available_roles": list(RBACManager.ROLE_PERMISSIONS.keys()),
     }
 
-@app.get("/api/v1/roles", response_model=RoleInfoResponse, tags=["Access Control"])
+@app.get("/api/v1/roles", tags=["Access Control"])
 def get_roles():
-    """Returns the matrix of role entitlements and accessible document tiers."""
     return {
         "roles": RBACManager.ROLE_PERMISSIONS,
-        "description": "Enterprise Role-Based Access Control matrix defining accessible departmental document tiers per employee role."
+        "description": "Enterprise RBAC matrix defining accessible departmental document tiers per role.",
     }
 
-@app.post("/api/v1/query", response_model=QueryResponse, tags=["Retrieval & Generation"])
+
+# =============================================================================
+# AUTHENTICATION ROUTES
+# =============================================================================
+@app.post("/api/v1/auth/register", tags=["Authentication"])
+def register(req: RegisterRequest):
+    if "@" not in req.email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if database.get_user_by_email(req.email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    try:
+        user = database.create_user(req.email, req.full_name, req.password, role="all_employees")
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    token = create_access_token(user)
+    return {"access_token": token, "token_type": "bearer", "user": user}
+
+@app.post("/api/v1/auth/login", tags=["Authentication"])
+def login(req: LoginRequest):
+    user = database.authenticate_user(req.email, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    token = create_access_token(user)
+    return {"access_token": token, "token_type": "bearer", "user": user}
+
+@app.get("/api/v1/auth/me", tags=["Authentication"])
+def auth_me(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"user": user, "authorized_tiers": RBACManager.get_allowed_categories(user["role"])}
+
+
+# =============================================================================
+# CHAT SESSION PERSISTENCE ROUTES (SQLITE)
+# =============================================================================
+@app.get("/api/v1/sessions", tags=["Sessions"])
+def list_user_sessions(user: Dict[str, Any] = Depends(get_current_user)):
+    return {"sessions": database.list_sessions(user["id"])}
+
+@app.post("/api/v1/sessions", tags=["Sessions"])
+def create_user_session(req: SessionCreateRequest, user: Dict[str, Any] = Depends(get_current_user)):
+    return {"session": database.create_session(user["id"], req.title or "New chat")}
+
+@app.patch("/api/v1/sessions/{session_id}", tags=["Sessions"])
+def rename_user_session(
+    session_id: str,
+    req: SessionRenameRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    updated = database.rename_session(session_id, user["id"], req.title)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"session": updated}
+
+@app.delete("/api/v1/sessions/{session_id}", tags=["Sessions"])
+def delete_user_session(session_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+    deleted = database.delete_session(session_id, user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"status": "deleted", "session_id": session_id}
+
+@app.get("/api/v1/sessions/{session_id}/messages", tags=["Sessions"])
+def get_session_messages(session_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+    sess = database.get_session(session_id, user["id"])
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"session": sess, "messages": database.list_messages(session_id)}
+
+
+# =============================================================================
+# RETRIEVAL & STREAMING CHAT
+# =============================================================================
+@app.post("/api/v1/query", tags=["Retrieval & Generation"])
 def execute_query(
     req: QueryRequest,
-    auth_role: str = Depends(resolve_user_role),
-    pipeline: UnifiedRAGPipeline = Depends(get_pipeline)
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    pipeline: UnifiedRAGPipeline = Depends(get_pipeline),
 ):
-    """
-    Executes role-filtered hybrid retrieval, cross-encoder reranking, and grounded LLM generation.
-    Returns complete response with verified citations and latency stopwatch diagnostics.
-    """
-    effective_role = req.role if req.role and req.role in RBACManager.ROLE_PERMISSIONS else auth_role
-
-    # Reconstruct history objects
+    effective_role = resolve_effective_role(user, req.role)
     from langchain_core.messages import HumanMessage, AIMessage
     formatted_history = []
-    for h in req.chat_history:
+    for h in req.chat_history or []:
         if h.get("role") == "user":
             formatted_history.append(HumanMessage(content=h.get("content", "")))
         elif h.get("role") == "assistant":
@@ -202,39 +268,61 @@ def execute_query(
         role=effective_role,
         initial_k=req.initial_k or 5,
         final_k=req.final_k or 3,
-        verbose=False
+        verbose=False,
     )
-
-    allowed_tiers = RBACManager.get_allowed_categories(effective_role)
-
     return {
         "answer": result["answer"],
         "standalone_query": result["standalone_query"],
         "role_used": effective_role,
-        "authorized_tiers": allowed_tiers,
+        "authorized_tiers": RBACManager.get_allowed_categories(effective_role),
         "citations": result["citations"],
-        "timings": result["timings"]
+        "timings": result["timings"],
     }
 
 @app.post("/api/v1/chat", tags=["Streaming"])
 def stream_chat(
     req: QueryRequest,
-    auth_role: str = Depends(resolve_user_role),
-    pipeline: UnifiedRAGPipeline = Depends(get_pipeline)
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    pipeline: UnifiedRAGPipeline = Depends(get_pipeline),
 ):
-    """
-    Server-Sent Events (SSE) streaming endpoint.
-    Streams answer tokens in real-time as they are synthesized by the LLM.
-    """
-    effective_role = req.role if req.role and req.role in RBACManager.ROLE_PERMISSIONS else auth_role
+    effective_role = resolve_effective_role(user, req.role)
+
+    # Validate session ownership if persisting to SQLite
+    persist_session = None
+    if user and req.session_id:
+        persist_session = database.get_session(req.session_id, user["id"])
+        if not persist_session:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
 
     from langchain_core.messages import HumanMessage, AIMessage
     formatted_history = []
-    for h in req.chat_history:
+    source_history = req.chat_history or []
+    if persist_session and not source_history:
+        source_history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in database.list_messages(persist_session["id"])
+        ]
+    for h in source_history:
         if h.get("role") == "user":
             formatted_history.append(HumanMessage(content=h.get("content", "")))
         elif h.get("role") == "assistant":
             formatted_history.append(AIMessage(content=h.get("content", "")))
+
+    # Persist user message immediately
+    user_msg_id = str(uuid.uuid4())
+    asst_msg_id = str(uuid.uuid4())
+    if persist_session:
+        database.add_message(
+            session_id=persist_session["id"],
+            role="user",
+            content=req.query,
+            message_id=user_msg_id,
+        )
+        if persist_session["title"] == "New chat":
+            new_title = req.query.strip()
+            if len(new_title) > 42:
+                new_title = new_title[:42].rstrip() + "..."
+            database.rename_session(persist_session["id"], user["id"], new_title)
 
     stream_result = pipeline.stream_query(
         user_query=req.query,
@@ -242,131 +330,82 @@ def stream_chat(
         role=effective_role,
         initial_k=req.initial_k or 5,
         final_k=req.final_k or 3,
-        verbose=False
+        verbose=False,
     )
 
     def event_generator():
-        # First send standalone query and citation metadata
         initial_payload = {
             "event": "metadata",
+            "user_message_id": user_msg_id,
+            "assistant_message_id": asst_msg_id,
             "standalone_query": stream_result["standalone_query"],
             "role": effective_role,
-            "citations": stream_result["citations"]
+            "citations": stream_result["citations"],
         }
         yield f"data: {json.dumps(initial_payload)}\n\n"
 
-        # Stream answer chunks
+        full_answer_parts: List[str] = []
         for token in stream_result["stream"]:
-            token_payload = {
-                "event": "token",
-                "token": token
-            }
-            yield f"data: {json.dumps(token_payload)}\n\n"
+            full_answer_parts.append(token)
+            yield f"data: {json.dumps({'event': 'token', 'token': token})}\n\n"
 
-        # Final completion event with timings
-        final_payload = {
-            "event": "done",
-            "timings": stream_result.get("timings", {})
-        }
-        yield f"data: {json.dumps(final_payload)}\n\n"
+        final_timings = stream_result.get("timings", {})
+        if persist_session:
+            database.add_message(
+                session_id=persist_session["id"],
+                role="assistant",
+                content="".join(full_answer_parts),
+                citations=stream_result["citations"],
+                timings=final_timings,
+                standalone_query=stream_result["standalone_query"],
+                message_id=asst_msg_id,
+            )
+
+        yield f"data: {json.dumps({'event': 'done', 'timings': final_timings, 'assistant_message_id': asst_msg_id})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
-@app.post("/api/v1/upload", response_model=UploadResponse, tags=["Administration"])
-async def upload_document(
-    file: UploadFile = File(..., description="Document file (.pdf, .docx, .txt)"),
-    department: str = Form(..., description="Target department tier (public, engineering, hr, finance, management)"),
-    auth_role: str = Depends(resolve_user_role),
-    pipeline: UnifiedRAGPipeline = Depends(get_pipeline)
-):
-    """
-    Admin-only endpoint for uploading documents into a departmental tier and re-indexing incrementally.
-    """
-    if not RBACManager.is_admin(auth_role):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Only users with 'admin' privileges are authorized to upload and ingest enterprise documents."
-        )
 
-    dept_clean = department.lower().strip()
-    valid_depts = {"public", "engineering", "hr", "finance", "management"}
-    if dept_clean not in valid_depts:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid department tier '{department}'. Must be one of: {list(valid_depts)}"
-        )
-
-    ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in {".pdf", ".docx", ".txt"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported file format '{ext}'. Must be .pdf, .docx, or .txt"
-        )
-
-    target_dir = os.path.join(parent_dir, "data", dept_clean)
-    os.makedirs(target_dir, exist_ok=True)
-    file_path = os.path.join(target_dir, file.filename)
-
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
-
-    # Execute incremental sync
-    sync_result = sync_incremental_ingestion(
-        docs_path=os.path.join(parent_dir, "data"),
-        persist_directory=os.path.join(parent_dir, "chroma_db")
-    )
-
-    # Reload pipeline in-memory BM25 index & vector corpus
-    pipeline.reload_corpus()
-
-    chunks_added = sync_result.get("total_new_chunks", 0)
-
-    return {
-        "status": "success",
-        "filename": file.filename,
-        "department": dept_clean,
-        "chunks_indexed": chunks_added,
-        "message": f"Successfully ingested {file.filename} into [{dept_clean.upper()}] tier with {chunks_added} chunks added."
-    }
-
+# =============================================================================
+# FEEDBACK, DOCUMENTS & ADMIN MANAGEMENT
+# =============================================================================
 @app.post("/api/v1/feedback", tags=["Observability"])
 def submit_feedback(
     req: FeedbackRequest,
-    auth_role: str = Depends(resolve_user_role)
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ):
-    """Records thumbs-up / thumbs-down user feedback to the audit trail."""
-    effective_role = req.role if req.role and req.role in RBACManager.ROLE_PERMISSIONS else auth_role
-    entry = {
-        "timestamp": datetime.now().isoformat(),
-        "message_id": req.message_id,
-        "role": effective_role,
-        "rating": req.rating,
-        "query": req.query,
-        "answer": req.answer,
-        "citations": req.citations or [],
-        "timings": req.timings or {}
-    }
+    effective_role = resolve_effective_role(user, req.role)
+    record = database.record_feedback_db(
+        user_id=user["id"] if user else None,
+        message_id=req.message_id,
+        rating=req.rating,
+        query=req.query,
+        answer=req.answer,
+        role=effective_role,
+        citations=req.citations or [],
+        timings=req.timings or {},
+    )
     try:
         with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to record feedback: {e}")
-    return {"status": "recorded", "message_id": req.message_id, "rating": req.rating}
+            f.write(json.dumps({**record, "query": req.query, "role": effective_role}) + "\n")
+    except Exception:
+        pass
+    return {"status": "recorded", **record}
 
-@app.get("/api/v1/documents", tags=["Administration"])
+@app.get("/api/v1/documents", tags=["Documents"])
 def list_documents(
-    auth_role: str = Depends(resolve_user_role),
-    pipeline: UnifiedRAGPipeline = Depends(get_pipeline)
+    role: Optional[str] = None,
+    user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+    pipeline: UnifiedRAGPipeline = Depends(get_pipeline),
 ):
-    """Lists indexed documents accessible to the caller's RBAC role."""
-    is_admin = RBACManager.is_admin(auth_role)
-    allowed = set(RBACManager.get_allowed_categories(auth_role))
+    effective_role = resolve_effective_role(user, role)
+    is_admin_view = RBACManager.is_admin(effective_role)
+    allowed = set(RBACManager.get_allowed_categories(effective_role))
     doc_stats: Dict[str, Dict[str, Any]] = {}
     for doc in pipeline.search_engine.cached_documents:
         meta = doc.metadata or {}
         dept = str(meta.get("access_level", "public")).lower()
-        if not is_admin and dept not in allowed:
+        if not is_admin_view and dept not in allowed:
             continue
         fname = meta.get("filename", "unknown")
         key = f"{dept}/{fname}"
@@ -375,14 +414,74 @@ def list_documents(
         doc_stats[key]["chunks"] += 1
     documents = sorted(doc_stats.values(), key=lambda x: (x["department"], x["filename"]))
     return {
-        "role": auth_role,
-        "authorized_tiers": list(allowed) if not is_admin else ["public", "engineering", "hr", "finance", "management"],
+        "role": effective_role,
+        "authorized_tiers": list(allowed) if not is_admin_view else ["public", "engineering", "hr", "finance", "management"],
         "total_documents": len(documents),
-        "documents": documents
+        "documents": documents,
     }
 
-# Optional static mount for built React frontend (located at <root>/frontend/dist)
-project_root = os.path.dirname(parent_dir)
+@app.post("/api/v1/upload", tags=["Administration"])
+async def upload_document(
+    file: UploadFile = File(...),
+    department: str = Form(...),
+    admin: Dict[str, Any] = Depends(require_admin),
+    pipeline: UnifiedRAGPipeline = Depends(get_pipeline),
+):
+    dept_clean = department.lower().strip()
+    valid_depts = {"public", "engineering", "hr", "finance", "management"}
+    if dept_clean not in valid_depts:
+        raise HTTPException(status_code=400, detail=f"Invalid department tier '{department}'.")
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in {".pdf", ".docx", ".txt"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported format '{ext}'. Use .pdf, .docx, or .txt.")
+
+    target_dir = os.path.join(parent_dir, "data", dept_clean)
+    os.makedirs(target_dir, exist_ok=True)
+    file_path = os.path.join(target_dir, file.filename)
+    content = await file.read()
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    sync_result = sync_incremental_ingestion(
+        docs_path=os.path.join(parent_dir, "data"),
+        persist_directory=os.path.join(parent_dir, "chroma_db"),
+    )
+    pipeline.reload_corpus()
+    chunks_added = sync_result.get("total_new_chunks", 0)
+    return {
+        "status": "success",
+        "filename": file.filename,
+        "department": dept_clean,
+        "chunks_indexed": chunks_added,
+        "message": f"Ingested {file.filename} into {dept_clean.upper()} ({chunks_added} chunks).",
+    }
+
+@app.get("/api/v1/admin/users", tags=["Administration"])
+def admin_list_users(admin: Dict[str, Any] = Depends(require_admin)):
+    return {"users": database.list_all_users()}
+
+@app.patch("/api/v1/admin/users/{user_id}/role", tags=["Administration"])
+def admin_update_user_role(
+    user_id: str,
+    req: RoleUpdateRequest,
+    admin: Dict[str, Any] = Depends(require_admin),
+):
+    norm_role = RBACManager.normalize_role(req.role)
+    if norm_role not in RBACManager.ROLE_PERMISSIONS:
+        raise HTTPException(status_code=400, detail=f"Invalid role '{req.role}'.")
+    updated = database.update_user_role(user_id, norm_role)
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"user": updated}
+
+@app.get("/api/v1/admin/feedback", tags=["Administration"])
+def admin_list_feedback(admin: Dict[str, Any] = Depends(require_admin)):
+    return {"feedback": database.list_feedback_db(limit=100)}
+
+
+# =============================================================================
+# STATIC FRONTEND MOUNT (FOR SINGLE-PORT PRODUCTION SERVING)
+# =============================================================================
 FRONTEND_DIST = os.path.join(project_root, "frontend", "dist")
 if os.path.isdir(FRONTEND_DIST):
     app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="frontend_assets")
@@ -393,5 +492,4 @@ if os.path.isdir(FRONTEND_DIST):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("api.main:app", host="0.0.0.0", port=8001, reload=True)
-
+    uvicorn.run("api.main:app", host="127.0.0.1", port=8001, reload=True)
