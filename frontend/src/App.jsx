@@ -18,7 +18,6 @@ import {
   Pencil,
   LogOut,
   Settings,
-  Youtube,
 } from 'lucide-react';
 import { ROLE_META, SAMPLE_QUERIES, DEPT_OPTIONS } from './constants';
 import {
@@ -40,7 +39,6 @@ import MessageBubble from './components/MessageBubble';
 import DocumentsModal from './components/DocumentsModal';
 import AdminConsoleModal from './components/AdminConsoleModal';
 import HomeView from './components/HomeView';
-import YouTubeSection from './components/YouTubeSection';
 
 const THEME_KEY = 'dms_internal_docs_theme_v4';
 
@@ -80,7 +78,6 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showDocs, setShowDocs] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
-  const [activeView, setActiveView] = useState('chat'); // 'chat' | 'youtube'
   const [feedbackMap, setFeedbackMap] = useState({});
   const [toast, setToast] = useState('');
 
@@ -186,7 +183,6 @@ export default function App() {
     setSessions([]);
     setActiveId('');
     setMessages([]);
-    setActiveView('chat');
     setFeedbackMap({});
   };
 
@@ -196,7 +192,6 @@ export default function App() {
       return;
     }
     setActiveId(id);
-    setActiveView('chat');
     setSidebarOpen(false);
     try {
       const res = await fetchSessionMessages(id);
@@ -212,7 +207,6 @@ export default function App() {
       setSessions((prev) => [res.session, ...prev]);
       setActiveId(res.session.id);
       setMessages([]);
-      setActiveView('chat');
       setSidebarOpen(false);
       setTimeout(() => inputRef.current?.focus(), 40);
     } catch (_) {
@@ -530,16 +524,6 @@ export default function App() {
               <FolderOpen size={14} />
               Accessible documents
             </button>
-            <button
-              className={`nav-btn ${activeView === 'youtube' ? 'primary' : ''}`}
-              onClick={() => {
-                setActiveView('youtube');
-                setSidebarOpen(false);
-              }}
-            >
-              <Youtube size={14} />
-              YouTube &amp; Edu Tech
-            </button>
             {isActualAdmin && (
               <button className="nav-btn" onClick={() => setShowAdmin(true)}>
                 <Settings size={14} />
@@ -594,11 +578,7 @@ export default function App() {
             >
               <Menu size={17} />
             </button>
-            <span className="topbar-title">
-              {activeView === 'youtube'
-                ? 'DMS AI Edu Tech — Live YouTube'
-                : activeSession?.title || 'Internal Docs'}
-            </span>
+            <span className="topbar-title">{activeSession?.title || 'Internal Docs'}</span>
           </div>
 
           <div className="topbar-right">
@@ -619,20 +599,7 @@ export default function App() {
 
         <div className="feed">
           <div className="feed-inner">
-            {activeView === 'youtube' ? (
-              <div className="home">
-                <div className="home-section-head">
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={() => setActiveView('chat')}
-                  >
-                    ← Back to workspace
-                  </button>
-                </div>
-                <YouTubeSection limit={12} />
-              </div>
-            ) : messages.length === 0 ? (
+            {messages.length === 0 ? (
               <HomeView
                 user={user}
                 effectiveRole={effectiveRole}
@@ -642,7 +609,6 @@ export default function App() {
                 onAsk={(q) => handleSend(q)}
                 onSelectSession={(id) => selectSession(id)}
                 onOpenDocs={() => setShowDocs(true)}
-                onOpenYouTube={() => setActiveView('youtube')}
               />
             ) : (
               messages.map((msg) => (

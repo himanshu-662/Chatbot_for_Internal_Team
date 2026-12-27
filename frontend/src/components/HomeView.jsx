@@ -8,13 +8,9 @@ import {
   MessageSquare,
   Search,
   BookOpen,
-  Globe,
-  Youtube,
-  ExternalLink,
 } from 'lucide-react';
 import { DEPT_OPTIONS, ROLE_META } from '../constants';
 import { fetchDocuments } from '../api';
-import YouTubeSection from './YouTubeSection';
 
 const DEPT_PROMPTS = {
   public: [
@@ -80,7 +76,6 @@ export default function HomeView({
   onAsk,
   onSelectSession,
   onOpenDocs,
-  onOpenYouTube,
 }) {
   const [selectedDept, setSelectedDept] = useState('all');
   const [docsData, setDocsData] = useState({ total_documents: 0, documents: [] });
@@ -153,49 +148,18 @@ export default function HomeView({
 
   return (
     <div className="home">
-      {/* DMS AI Edu Tech Cover Banner */}
-      <div className="cover-banner">
-        <div className="cover-banner-body">
-          <div className="cover-eyebrow">
-            <Globe size={12} /> DMS AI Edu Tech · Official Hub
-          </div>
-          <h1 className="cover-title">
-            {getGreeting()}, {firstName}
-          </h1>
-          <p className="cover-sub">
-            Career growth, B.Tech &amp; JNTUH exam prep, AI coding tutorials, and your{' '}
-            <strong>{roleInfo.label}</strong> internal knowledge base —{' '}
-            <strong>{docsData.total_documents || 0}</strong> docs ({totalChunks} passages) ready to
-            search.
-          </p>
-          <div className="cover-actions">
-            <a
-              href="https://dmsaiedu.tech"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-primary"
-            >
-              Visit dmsaiedu.tech <ExternalLink size={13} />
-            </a>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={onOpenYouTube}
-            >
-              <Youtube size={14} className="yt-icon" /> Live YouTube Feed
-            </button>
-          </div>
-        </div>
-        <div className="cover-badges">
-          <span className="cover-pill">B.Tech &amp; JNTUH Prep</span>
-          <span className="cover-pill">AI &amp; Coding</span>
-          <span className="cover-pill">ATS Resumes</span>
-          <span className="cover-pill">Pre-LLM RBAC</span>
-        </div>
-      </div>
-
-      {/* Quick Stats Row */}
+      {/* Greeting Header */}
       <div className="home-hero">
+        <h1>
+          {getGreeting()}, {firstName}
+        </h1>
+        <p className="home-sub">
+          You have <strong>{roleInfo.label}</strong> access across{' '}
+          <strong>{docsData.total_documents || 0}</strong> documents ({totalChunks} indexed
+          passages). Ask a question below or pick a folder to explore.
+        </p>
+
+        {/* Quick Stats Row */}
         <div className="home-stats">
           <button type="button" className="stat-card" onClick={onOpenDocs}>
             <FolderOpen size={15} />
@@ -325,9 +289,6 @@ export default function HomeView({
           </div>
         </div>
       )}
-
-      {/* Live YouTube & DMS AI Edu Tech Website Section */}
-      <YouTubeSection limit={3} compact onOpenFull={onOpenYouTube} />
 
       {/* Recent Conversations */}
       {recentThreads.length > 0 && (
