@@ -248,3 +248,14 @@ export async function listAdminFeedback() {
   if (!res.ok) throw new Error(await parseError(res, 'Failed to load feedback log'));
   return res.json();
 }
+
+// =============================================================================
+// LIVE YOUTUBE & DMS AI EDU TECH WEBSITE
+// =============================================================================
+export async function fetchYouTubeVideos(refresh = false, limit = 12) {
+  const res = await fetch(
+    `${API_BASE}/youtube/videos?refresh=${refresh ? 'true' : 'false'}&limit=${limit}`
+  );
+  if (!res.ok) throw new Error(await parseError(res, 'Failed to load YouTube videos'));
+  return res.json();
+}

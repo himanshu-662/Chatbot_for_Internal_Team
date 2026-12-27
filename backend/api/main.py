@@ -2,8 +2,11 @@ import os
 import sys
 import json
 import uuid
+import time
 import sqlite3
 import logging
+import urllib.request
+import xml.etree.ElementTree as ET
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from fastapi import FastAPI, HTTPException, Header, Depends, UploadFile, File, Form, status
@@ -175,6 +178,89 @@ def get_roles():
         "roles": RBACManager.ROLE_PERMISSIONS,
         "description": "Enterprise RBAC matrix defining accessible departmental document tiers per role.",
     }
+
+
+# =============================================================================
+# LIVE YOUTUBE DATA FEED (DMS AI EDU TECH)
+# =============================================================================
+YOUTUBE_CHANNEL_ID = os.environ.get("YOUTUBE_CHANNEL_ID", "UCBJZPHSyqkOIhB7LEJFxq2w")
+YOUTUBE_CACHE_TTL = 300  # 5 minutes
+_youtube_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+DMS_EDU_WEBSITE = {
+    "name": "DMS AI Edu Tech",
+    "url": "https://dmsaiedu.tech",
+    "description": "B.Tech academic guidance, AI education, coding tutorials, ATS-friendly resumes, and placement preparation.",
+    "email": "contact@dmsaiedu.tech",
+    "highlights": ["B.Tech & JNTUH Prep", "AI & Coding", "Placements & Resumes"],
+}
+
+@app.get("/api/v1/youtube/videos", tags=["YouTube & Media"])
+def get_youtube_videos(refresh: bool = False, limit: int = 12):
+    """Fetches live latest videos from the DMS AI Edu Tech YouTube channel Atom RSS feed."""
+    now = time.time()
+    if not refresh and _youtube_cache["data"] and (now - _youtube_cache["ts"]) < YOUTUBE_CACHE_TTL:
+        cached = _youtube_cache["data"]
+        return {**cached, "videos": cached["videos"][: max(1, min(limit, 15))], "cached": True}
+
+    feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={YOUTUBE_CHANNEL_ID}"
+    req = urllib.request.Request(feed_url, headers={"User-Agent": "DMS-Internal-Portal/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            xml_bytes = resp.read()
+    except Exception as e:
+        if _youtube_cache["data"]:
+            return {**_youtube_cache["data"], "cached": True, "warning": f"Using cached feed: {e}"}
+        raise HTTPException(status_code=502, detail=f"Unable to fetch live YouTube feed: {e}")
+
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "yt": "http://www.youtube.com/xml/schemas/2015",
+        "media": "http://search.yahoo.com/mrss/",
+    }
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        raise HTTPException(status_code=502, detail=f"Malformed YouTube feed XML: {e}")
+
+    channel_title_el = root.find("atom:title", ns)
+    channel_title = channel_title_el.text.strip() if channel_title_el is not None and channel_title_el.text else "DMS AI Edu Tech"
+
+    videos = []
+    for entry in root.findall("atom:entry", ns):
+        vid_el = entry.find("yt:videoId", ns)
+        title_el = entry.find("atom:title", ns)
+        pub_el = entry.find("atom:published", ns)
+        desc_el = entry.find("media:group/media:description", ns)
+        if vid_el is None or not vid_el.text:
+            continue
+        vid = vid_el.text.strip()
+        desc = (desc_el.text or "").strip() if desc_el is not None else ""
+        videos.append(
+            {
+                "id": vid,
+                "title": (title_el.text or "").strip() if title_el is not None else "Untitled Video",
+                "published": (pub_el.text or "").strip() if pub_el is not None else "",
+                "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "embed_url": f"https://www.youtube.com/embed/{vid}",
+                "description": desc[:220],
+            }
+        )
+
+    payload = {
+        "channel_id": YOUTUBE_CHANNEL_ID,
+        "channel_title": channel_title,
+        "channel_url": f"https://www.youtube.com/channel/{YOUTUBE_CHANNEL_ID}",
+        "website": DMS_EDU_WEBSITE,
+        "fetched_at": datetime.utcnow().isoformat(),
+        "total_videos": len(videos),
+        "videos": videos,
+        "cached": False,
+    }
+    _youtube_cache["ts"] = now
+    _youtube_cache["data"] = payload
+    return {**payload, "videos": videos[: max(1, min(limit, 15))]}
 
 
 # =============================================================================
